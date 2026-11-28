@@ -144,7 +144,12 @@ pub fn run_within(c: &mut Command, limit: Duration) -> std::io::Result<std::proc
 /// A `Command` for a CLI with the augmented PATH and no console window on Windows.
 pub fn command(bin: &Path) -> Command {
     let mut c = Command::new(bin);
-    c.env("PATH", path_var()).current_dir(std::env::temp_dir());
+    // An empty folder of our own: Claude Code indexes its working directory at startup, and the
+    // shared temp folder can hold thousands of files.
+    let dir = std::env::temp_dir().join("murmur-cli");
+    let _ = std::fs::create_dir_all(&dir);
+    let dir = if dir.is_dir() { dir } else { std::env::temp_dir() };
+    c.env("PATH", path_var()).current_dir(dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

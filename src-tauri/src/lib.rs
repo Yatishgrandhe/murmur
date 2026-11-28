@@ -377,7 +377,8 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         copied = true;
     }
     // the always-on log keeps counts only; the dictated words go out only in self-test runs (MURMUR_REPORT)
-    let mut data = serde_json::json!({"ms": t0.elapsed().as_millis() as u64, "warning": warning, "provider": used, "copied": copied,
+    // "provider" is what produced the text ("off" = raw words); "configured" is what was asked for
+    let mut data = serde_json::json!({"ms": t0.elapsed().as_millis() as u64, "warning": warning, "provider": used, "configured": s.provider, "copied": copied,
         "raw_words": raw.split_whitespace().count(), "text_words": text.split_whitespace().count()});
     if std::env::var_os("MURMUR_REPORT").is_some() {
         data["raw"] = raw.clone().into();

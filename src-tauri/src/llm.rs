@@ -6,10 +6,10 @@
 use crate::cli;
 use crate::settings::{self, Settings};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::mpsc::Receiver;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::thread::JoinHandle;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
@@ -245,8 +245,9 @@ pub enum Pending {
         codex_out: Option<PathBuf>,
         prompt_file: Option<PathBuf>,
         stdout: Receiver<String>,
-        stderr: JoinHandle<String>,
+        stderr: Tail,
         codex_system: Option<String>,
+        spawned: Instant,
     },
     Api {
         provider: String,
@@ -261,24 +262,66 @@ fn tmp_file(tag: &str) -> PathBuf {
 }
 
 /// Streams stdout line by line so a finished answer can be used before the CLI exits.
+/// Lossy: one line that isn't valid UTF-8 must not end the stream (and with it the answer).
 fn line_reader(r: impl Read + Send + 'static) -> Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        for line in BufReader::new(r).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
+        let mut r = BufReader::new(r);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
     rx
 }
 
-fn reader(mut r: impl Read + Send + 'static) -> JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = r.read_to_string(&mut s);
-        s
-    })
+/// The last few KB a stream printed, readable at any time without waiting for EOF
+/// (a grandchild holding the pipe open must never block us).
+#[derive(Clone, Default)]
+pub struct Tail(Arc<Mutex<Vec<u8>>>);
+
+impl Tail {
+    const MAX: usize = 8 * 1024;
+
+    fn spawn(mut r: impl Read + Send + 'static) -> Tail {
+        let tail = Tail::default();
+        let t = tail.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut b = t.0.lock().unwrap_or_else(|e| e.into_inner());
+                b.extend_from_slice(&chunk[..n]);
+                if b.len() > Self::MAX {
+                    let cut = b.len() - Self::MAX;
+                    b.drain(..cut);
+                }
+            }
+        });
+        tail
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    }
+}
+
+/// Short, single-line excerpt for the log.
+fn excerpt(s: &str, n: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let start = flat.char_indices().rev().nth(n.saturating_sub(1)).map(|(i, _)| i).unwrap_or(0);
+    flat[start..].to_string()
 }
 
 impl Pending {
@@ -291,7 +334,13 @@ impl Pending {
                 let pf = tmp_file("prompt");
                 std::fs::write(&pf, &system).map_err(|e| e.to_string())?;
                 let mut c = cli::command(&bin);
+                // No extended thinking: on Murmur's prompt Haiku otherwise "thinks" for 700-5,500 tokens
+                // before a ~120-token rewrite, which took 6-40 s and blew the timeout on longer
+                // dictations. Off, the same rewrite takes ~2 s. The env var and the setting each
+                // disable it; both are set in case one stops being honored.
+                c.env("MAX_THINKING_TOKENS", "0");
                 c.args(["-p", "--model", if s.claude_model.is_empty() { "haiku" } else { &s.claude_model }])
+                    .args(["--settings", r#"{"alwaysThinkingEnabled":false}"#])
                     .args(["--tools", "", "--strict-mcp-config", "--setting-sources", ""])
                     .args(["--no-session-persistence", "--disable-slash-commands", "--effort", "low"])
                     // stream-json keeps the CLI waiting for input (plain stdin gives up after 3 s)
@@ -331,8 +380,8 @@ impl Pending {
             .spawn()
             .map_err(|e| format!("Couldn't start the AI helper: {e}"))?;
         let stdout = line_reader(child.stdout.take().unwrap());
-        let stderr = reader(child.stderr.take().unwrap());
-        Ok(Pending::Cli { child, codex_out, prompt_file, stdout, stderr, codex_system })
+        let stderr = Tail::spawn(child.stderr.take().unwrap());
+        Ok(Pending::Cli { child, codex_out, prompt_file, stdout, stderr, codex_system, spawned: Instant::now() })
     }
 
     pub fn is_off(&self) -> bool {
@@ -354,7 +403,7 @@ impl Pending {
         match self {
             Pending::Off => Ok(text.to_string()),
             Pending::Api { provider, model, system } => api_call(&provider, &model, &system, &user_message(text)),
-            Pending::Cli { mut child, codex_out, prompt_file, stdout, stderr, codex_system } => {
+            Pending::Cli { mut child, codex_out, prompt_file, stdout, stderr, codex_system, spawned } => {
                 let input = match &codex_system {
                     Some(sys) => format!("{sys}\n{}", user_message(text)),
                     None => {
@@ -362,10 +411,16 @@ impl Pending {
                         format!("{msg}\n")
                     }
                 };
+                let sent = Instant::now();
+                let deadline = sent + TIMEOUT;
+                // Write (then close) stdin on its own thread: a CLI that isn't reading must not be able
+                // to block us before the deadline even starts.
                 if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(input.as_bytes()).map_err(|e| format!("AI helper closed early: {e}"))?;
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(input.as_bytes());
+                    });
                 }
-                let deadline = Instant::now() + TIMEOUT;
+                let mut diag = Diag { idle_ms: sent.duration_since(spawned).as_millis() as u64, ..Default::default() };
                 let mut out = String::new();
                 let cleanup = |f: &Option<PathBuf>| {
                     if let Some(f) = f {
@@ -374,18 +429,18 @@ impl Pending {
                 };
                 let status = loop {
                     while let Ok(line) = stdout.try_recv() {
+                        diag.saw(&line, sent);
                         // Both CLIs print the answer well before they exit (Claude Code spends ~1.3 s on a
                         // post-turn summary, Codex ~0.4 s). Take the answer as soon as it arrives.
-                        {
-                            if let Some(answer) = early_answer(&line) {
-                                cli::kill_tree(&mut child);
-                                std::thread::spawn(move || {
-                                    let _ = child.wait();
-                                });
-                                cleanup(&prompt_file);
-                                cleanup(&codex_out);
-                                return Ok(tidy_output(&answer));
-                            }
+                        if let Some(answer) = early_answer(&line) {
+                            cli::kill_tree(&mut child);
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
+                            cleanup(&prompt_file);
+                            cleanup(&codex_out);
+                            diag.done(true, sent, None, "");
+                            return Ok(tidy_output(&answer));
                         }
                         out.push_str(&line);
                         out.push('\n');
@@ -394,19 +449,42 @@ impl Pending {
                         Ok(Some(st)) => break st,
                         Ok(None) if Instant::now() > deadline => {
                             cli::kill_tree(&mut child);
+                            std::thread::spawn(move || {
+                                let _ = child.wait();
+                            });
                             cleanup(&prompt_file);
+                            // last chance: an answer that arrived in a shape we didn't take early
+                            let rescued = match &codex_out {
+                                Some(f) => std::fs::read_to_string(f).unwrap_or_default(),
+                                None => parse_stream_result(&out).unwrap_or_default(),
+                            };
+                            cleanup(&codex_out);
+                            if !rescued.trim().is_empty() {
+                                diag.done(true, sent, None, "");
+                                return Ok(tidy_output(&rescued));
+                            }
+                            diag.done(false, sent, Some("timeout"), &stderr.text());
                             return Err("The AI took too long, so Murmur pasted your raw words.".into());
                         }
                         Ok(None) => std::thread::sleep(Duration::from_millis(8)),
-                        Err(e) => return Err(e.to_string()),
+                        Err(e) => {
+                            cli::kill_tree(&mut child);
+                            cleanup(&prompt_file);
+                            cleanup(&codex_out);
+                            diag.done(false, sent, Some("wait"), &stderr.text());
+                            return Err(e.to_string());
+                        }
                     }
                 };
                 // drain whatever is left
                 while let Ok(line) = stdout.recv_timeout(Duration::from_millis(200)) {
+                    diag.saw(&line, sent);
                     out.push_str(&line);
                     out.push('\n');
                 }
-                let err = stderr.join().unwrap_or_default();
+                // give the stderr reader a moment to catch the last bytes, but never wait for EOF
+                std::thread::sleep(Duration::from_millis(50));
+                let err = stderr.text();
                 cleanup(&prompt_file);
                 let result = match &codex_out {
                     Some(f) => {
@@ -414,8 +492,15 @@ impl Pending {
                         let _ = std::fs::remove_file(f);
                         r
                     }
-                    None => parse_stream_result(&out)?,
+                    None => match parse_stream_result(&out) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            diag.done(false, sent, Some("error_result"), &err);
+                            return Err(e);
+                        }
+                    },
                 };
+                diag.done(status.success() && !result.trim().is_empty(), sent, (!status.success()).then_some("exit"), &err);
                 let combined = format!("{out}\n{err}").to_lowercase();
                 if !status.success() || result.trim().is_empty() {
                     if combined.contains("not logged in") || combined.contains("/login") || combined.contains("login") && combined.contains("required") {
@@ -433,13 +518,78 @@ impl Pending {
     }
 }
 
-/// A complete assistant reply in Claude Code's stream-json output (ignores the synthetic
-/// "Not logged in" style messages, which are handled via the final result line).
+/// What the CLI did during one rewrite, for the diagnostic log: when output started, which
+/// event types it printed, whether it retried, and (on failure) the end of its stderr.
+#[derive(Default)]
+struct Diag {
+    idle_ms: u64,
+    lines: u32,
+    first_line_ms: Option<u64>,
+    first_assistant_ms: Option<u64>,
+    retries: u32,
+    kinds: Vec<String>,
+}
+
+impl Diag {
+    fn saw(&mut self, line: &str, sent: Instant) {
+        let ms = sent.elapsed().as_millis() as u64;
+        self.lines += 1;
+        self.first_line_ms.get_or_insert(ms);
+        let kind = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => match (v["type"].as_str(), v["subtype"].as_str()) {
+                (Some(t), Some(s)) => format!("{t}:{s}"),
+                (Some(t), None) => t.to_string(),
+                _ => "json".into(),
+            },
+            Err(_) => "text".into(),
+        };
+        if kind == "system:api_retry" {
+            self.retries += 1;
+        }
+        if kind == "assistant" {
+            self.first_assistant_ms.get_or_insert(ms);
+        }
+        if self.kinds.last() != Some(&kind) {
+            self.kinds.push(kind);
+            if self.kinds.len() > 16 {
+                self.kinds.remove(0);
+            }
+        }
+    }
+
+    fn done(&self, ok: bool, sent: Instant, fail: Option<&str>, stderr: &str) {
+        crate::report(
+            "rewrite",
+            serde_json::json!({
+                "ok": ok,
+                "fail": fail,
+                "idle_ms": self.idle_ms,
+                "ms": sent.elapsed().as_millis() as u64,
+                "first_line_ms": self.first_line_ms,
+                "first_assistant_ms": self.first_assistant_ms,
+                "lines": self.lines,
+                "retries": self.retries,
+                "kinds": self.kinds.join(","),
+                "stderr": if ok || stderr.trim().is_empty() { serde_json::Value::Null } else { excerpt(stderr, 300).into() },
+            }),
+        );
+    }
+}
+
+/// A complete reply in the CLI's streamed output, taken as soon as it appears: an assistant
+/// message with text, or Claude Code's final `result` line (ignores the synthetic
+/// "Not logged in" style messages and error results, which are handled after exit).
 pub fn early_answer(line: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     // Codex `exec --json`
     if v["type"] == "item.completed" && v["item"]["type"] == "agent_message" {
         return v["item"]["text"].as_str().filter(|t| !t.trim().is_empty()).map(String::from);
+    }
+    if v["type"] == "result" {
+        if v["is_error"].as_bool().unwrap_or(false) {
+            return None;
+        }
+        return v["result"].as_str().filter(|t| !t.trim().is_empty()).map(String::from);
     }
     if v["type"] != "assistant" || v["message"]["model"] == "<synthetic>" || v["message"]["stop_reason"] == "tool_use" {
         return None;
@@ -597,7 +747,11 @@ mod tests {
         assert_eq!(early_answer(a).as_deref(), Some("Hello."));
         let syn = r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Not logged in"}]}}"#;
         assert_eq!(early_answer(syn), None);
-        assert_eq!(early_answer(r#"{"type":"result","result":"x"}"#), None);
+        assert_eq!(early_answer(r#"{"type":"result","is_error":false,"result":"Hi there."}"#).as_deref(), Some("Hi there."));
+        assert_eq!(early_answer(r#"{"type":"result","is_error":true,"result":"Not logged in"}"#), None);
+        assert_eq!(early_answer(r#"{"type":"result","is_error":false,"result":"  "}"#), None);
+        assert_eq!(excerpt("a\n  b c", 3), "b c");
+        assert_eq!(excerpt("short", 300), "short");
         let codex = r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"See you at noon."}}"#;
         assert_eq!(early_answer(codex).as_deref(), Some("See you at noon."));
     }
