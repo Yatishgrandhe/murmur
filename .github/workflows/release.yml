@@ -7,8 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to (re)build and attach installers to, e.g. v0.2.0
+        description: Release tag to (re)build and attach installers to, e.g. v0.2.0 (created if missing)
         required: true
+      windows_only:
+        description: Build only the Windows installer
+        type: boolean
+        default: false
+      draft:
+        description: Create the release as a draft (publish it after testing)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -19,13 +27,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: macOS Apple Silicon
-            os: macos-latest
-            args: ""   # runner is Apple Silicon; an explicit --target breaks linking whisper.cpp (___isPlatformVersionAtLeast)
-          - name: Windows x64
-            os: windows-2022
-            args: ""
+        # macOS: the runner is Apple Silicon; an explicit --target breaks linking whisper.cpp (___isPlatformVersionAtLeast)
+        include: ${{ fromJSON(inputs.windows_only && '[{"name":"Windows x64","os":"windows-2022","args":""}]' || '[{"name":"macOS Apple Silicon","os":"macos-latest","args":""},{"name":"Windows x64","os":"windows-2022","args":""}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,13 +39,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: vs2022
+          key: vs2022-portable-cpu
       - name: LLVM for bindgen (whisper.cpp)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install llvm -y --no-progress
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      # whisper.cpp defaults to GGML_NATIVE, which compiles for the build runner's CPU. The
+      # runners have AVX-512, so the app died at launch (0xC000001D illegal instruction) on
+      # PCs without it, e.g. 12th-gen Intel laptops. Target AVX2 (Haswell / Zen 1 and newer).
+      # whisper-rs-sys forwards GGML_* env vars to CMake.
+      - name: Portable CPU build of whisper.cpp
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "GGML_NATIVE=OFF", "GGML_AVX=ON", "GGML_AVX2=ON", "GGML_FMA=ON", "GGML_F16C=ON", "GGML_AVX512=OFF" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Bundled speech model
         shell: bash
         run: bash scripts/fetch-model.sh
@@ -107,7 +119,7 @@ jobs:
             **macOS (Apple Silicon):** download the `.dmg`, drag Murmur into Applications and open it from there. First launch: right-click Murmur → Open.
             **Windows 10/11:** download the `-setup.exe` and run it (per-user, no admin). If SmartScreen appears, click More info → Run anyway.
             Then follow the setup window: it asks for each permission only when you click it, connects your own Claude or ChatGPT account, and verifies the connection with one test message. Nothing else is downloaded or installed.
-          releaseDraft: false
+          releaseDraft: ${{ inputs.draft || false }}
           prerelease: false
           args: ${{ matrix.args }}
       # Fail loudly if the Mac app lacks the microphone entitlement or the stable certificate:

@@ -30,13 +30,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: vs2022
+          key: vs2022-portable-cpu
       - name: LLVM for bindgen (whisper.cpp)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install llvm -y --no-progress
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      # Same portable whisper.cpp CPU target as the release build (see release.yml).
+      - name: Portable CPU build of whisper.cpp
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "GGML_NATIVE=OFF", "GGML_AVX=ON", "GGML_AVX2=ON", "GGML_FMA=ON", "GGML_F16C=ON", "GGML_AVX512=OFF" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: Bundled speech model
         shell: bash
         run: bash ../scripts/fetch-model.sh
