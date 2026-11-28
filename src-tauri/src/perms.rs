@@ -93,6 +93,7 @@ pub fn reset_accessibility() -> Result<(), String> {
 /// its own entries in those states, so the setup buttons show the macOS prompt again and Murmur
 /// is listed in Settings. Working permissions are never touched.
 pub fn heal_after_update() -> Vec<&'static str> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))] // only macOS has entries to clear
     let mut cleared = Vec::new();
     #[cfg(target_os = "macos")]
     {
