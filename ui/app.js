@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 
 // ───────── bridge (with a mock so the UI can be previewed in a browser) ─────────
 const mock = (() => {
-  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: true, sounds: true, onboarded: !location.hash.includes('onboard') };
+  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: true, sounds: true, onboarded: !location.hash.includes('onboard') };
   const now = Date.now();
   const history = [
     { ts: now - 6e4, raw: 'um so can you send me the the report by friday no sorry thursday thanks', text: 'Can you send me the report by Thursday? Thanks!', provider: 'claude', seconds: 5.2, ms: 1180 },
@@ -16,7 +16,12 @@ const mock = (() => {
   return {
     get_state: () => ({ settings: s, history, platform: 'macos', vibrancy: false, defaultShortcut: 'Alt+Space', launchAtLogin: false, version: '0.4.0',
       speech: { engine: 'local', ready: true, can_request: false, on_device: true, detail: 'Whisper tiny.en on this computer' },
-      systemSpeech: { engine: 'apple', ready: true, can_request: false, on_device: true, detail: 'Apple speech recognition, on this Mac' } }),
+      systemSpeech: { engine: 'apple', ready: true, can_request: false, on_device: true, detail: 'Apple speech recognition, on this Mac' },
+      update: { state: location.hash.includes('update') ? 'ready' : 'current', version: location.hash.includes('update') ? '0.7.1' : null },
+      contexts: [{ id: 'chat', label: 'Chat', default: 'casual' }, { id: 'email', label: 'Email', default: 'email' }, { id: 'code', label: 'Code & terminal', default: 'clean' }, { id: 'ai', label: 'AI assistants', default: 'prompt' }, { id: 'docs', label: 'Notes & docs', default: '' }] }),
+    update_status: () => ({ state: 'current' }),
+    check_update: () => ({ state: 'current' }),
+    install_update: () => null,
     permissions: () => ({ mic: 'granted', speech: 'granted', accessibility: 'not_asked', all_granted: false, not_installed: false }),
     request_permission: () => ({ mic: 'granted', speech: 'granted', accessibility: 'granted', all_granted: true, not_installed: false }),
     verify_provider: async () => { await new Promise(r => setTimeout(r, 1200)); return { ok: true, ms: 1100 }; },
@@ -144,7 +149,7 @@ function itemHTML(i) {
   return `<div class="item" data-ts="${i.ts}">
     <p>${esc(i.text)}</p>
     ${changed ? `<p class="raw">${esc(i.raw)}</p>` : ''}
-    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span><span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
+    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(STYLE_NAME[i.style] || i.style) : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
     <div class="acts"><button class="btn icon" data-copy title="Copy"><i data-i="copy"></i></button><button class="btn icon" data-del title="Delete"><i data-i="trash"></i></button></div>
   </div>`;
 }
@@ -243,6 +248,50 @@ const STYLE_DESC = {
   prompt: 'Prompt mode: describe what you want from an AI, and Murmur writes a full, structured prompt with the goal, context, key requirements, constraints and output format. Also in the menu bar.',
   custom: 'Describe exactly how you want your text to read.',
 };
+const STYLE_NAME = { clean: 'Clean', polished: 'Polished', casual: 'Casual', email: 'Email', prompt: 'Prompt', custom: 'Custom' };
+const CTX_APPS = {
+  chat: 'Slack, Discord, Teams, WhatsApp, Messages',
+  email: 'Mail, Outlook, Spark, Superhuman',
+  code: 'VS Code, Cursor, Xcode, JetBrains, Terminal, iTerm',
+  ai: 'ChatGPT, Claude, Codex, Perplexity',
+  docs: 'Notes, Notion, Obsidian, Word, Pages',
+};
+function renderAppStyles() {
+  const on = st.settings.app_styles !== false;
+  $('#appStyles').checked = on;
+  const list = $('#ctxList'); list.classList.toggle('off', !on);
+  list.innerHTML = (st.contexts || []).map(c => {
+    const cur = (st.settings.context_styles || {})[c.id] ?? (c.default || 'main');
+    const opts = [['main', 'Main style'], ...Object.entries(STYLE_NAME)].map(([v, l]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${l}</option>`).join('');
+    return `<div class="ctx-row"><b>${esc(c.label)}</b><span>${esc(CTX_APPS[c.id] || '')}</span><select class="field" data-ctx="${c.id}">${opts}</select></div>`;
+  }).join('');
+  $$('#ctxList select').forEach(sel => sel.onchange = () => save({ context_styles: { ...(st.settings.context_styles || {}), [sel.dataset.ctx]: sel.value } }));
+}
+$('#appStyles').onchange = async e => { if (await save({ app_styles: e.target.checked })) renderAppStyles(); };
+
+// ───────── updates ─────────
+function renderUpdate() {
+  const u = st.update || {}, card = $('#updateCard');
+  $('#autoUpdate').checked = st.settings.auto_update !== false;
+  const show = ['downloading', 'ready'].includes(u.state);
+  card.classList.toggle('hidden', !show);
+  if (!show) return;
+  $('#updTitle').textContent = u.state === 'ready' ? `Murmur ${u.version} is ready` : `Downloading Murmur ${u.version}…`;
+  $('#updText').textContent = u.state === 'ready'
+    ? 'Restart now, or it installs the next time you quit Murmur. Your permissions and settings stay.'
+    : `${u.progress ?? 0}% · it installs when you restart Murmur.`;
+  $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
+}
+$('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };
+$('#autoUpdate').onchange = e => save({ auto_update: e.target.checked });
+$('#checkUpd').onclick = async e => {
+  e.preventDefault(); toast('Checking for updates…');
+  st.update = await invoke('check_update'); renderUpdate();
+  const u = st.update;
+  toast(u.state === 'current' ? `You're on the latest version (${st.version})` : u.state === 'ready' ? `Murmur ${u.version} is ready to install` : u.state === 'error' ? (u.error || 'Update check failed') : 'Downloading update…');
+};
+listen('update', u => { st.update = u; renderUpdate(); });
+
 function renderStyle() {
   $$('#styles button').forEach(b => b.classList.toggle('on', b.dataset.v === st.settings.style));
   $('#styleDesc').textContent = (STYLE_DESC[st.settings.style] || '').replace('menu bar', pick('menu bar', 'system tray'));
@@ -589,7 +638,7 @@ async function checkInstallers() {
 
 // ───────── boot ─────────
 function renderAll() {
-  paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderSpeech(); renderChips(); renderHistory(); renderStatus(); renderPerm();
+  paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderAppStyles(); renderUpdate(); renderSpeech(); renderChips(); renderHistory(); renderStatus(); renderPerm();
   $('#sounds').checked = st.settings.sounds; $('#restore').checked = st.settings.restore_clipboard; $('#autostart').checked = st.launchAtLogin;
   $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word);
 }

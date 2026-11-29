@@ -26,6 +26,11 @@ what you meant to type, and pastes it into the app you're in: Slack, Gmail, VS C
   dictation transcribes in about 0.1 s. You can switch to ChatGPT's transcription (free with a ChatGPT plan, through
   Codex's sign-in) or to the recognizer built into your OS. Claude has no speech-to-text service other apps may use,
   so Claude does the rewrite.
+- **Writes for the app you're in.** Casual in Slack, a ready-to-send email in Mail, exact text in VS Code or the
+  terminal, a full prompt in ChatGPT or Claude. Murmur reads only which app is in front (never what's on screen) and
+  picks the style; change or turn off any of it under AI Rewrite.
+- **Updates itself.** New versions download in the background and install when you restart or quit Murmur. Every
+  release is signed with the same certificate, so your permissions and settings carry over.
 - **Small.** The installer is about 35 MB, almost all of it the speech model.
 
 ## Install
@@ -67,6 +72,30 @@ more, because earlier builds were signed differently.) If an update ever finds a
 **on** but not working, or a microphone refusal from an older build), Murmur clears only its own entry on first
 launch so the setup button shows the macOS prompt again. The app carries the `audio-input` entitlement that macOS
 requires before it will show the microphone prompt at all.
+
+### Writing style per app
+
+**AI Rewrite → Match the app you're in** (on by default). When you press the shortcut, Murmur looks at which app is in
+front (its bundle id on macOS, its exe name on Windows) and uses that context's style:
+
+| Context | Apps | Default style |
+|---|---|---|
+| Chat | Slack, Discord, Teams, WhatsApp, Telegram, Messages, Signal | Casual |
+| Email | Mail, Outlook, Spark, Superhuman, Thunderbird | Email |
+| Code & terminal | VS Code, Cursor, Windsurf, Xcode, JetBrains IDEs, Zed, Terminal, iTerm, Warp, Ghostty, Windows Terminal | Clean |
+| AI assistants | ChatGPT, Claude, Codex, Perplexity | Prompt |
+| Notes & docs | Notes, Notion, Obsidian, Word, Pages, Bear | your main style |
+
+Any other app uses your main style, and Prompt Mode (menu bar) always wins. History shows which app and style each
+dictation used.
+
+### Updates
+
+Murmur checks `releases/latest/download/latest.json` 20 seconds after launch and every 6 hours, downloads a new version
+in the background (verified against the update-signing key built into the app) and installs it when you click
+**Restart to update** on Home, choose **Check for Updates…** in the menu bar, or quit Murmur. It never restarts in the
+middle of a dictation. Turn it off under Shortcut → **Update automatically**. Versions before 0.7.0 don't have the
+updater, so install 0.7.0 by hand once.
 
 ### Speech recognition (Voice)
 
@@ -204,6 +233,8 @@ src-tauri/src/
   lib.rs       shortcut state machine (hold / tap-for-hands-free / esc), pipeline, windows, tray, commands
   audio.rs     mic capture thread, live levels for the waves, 16 kHz resampling, silence gate, UI chimes
   stt.rs       picks the speech engine; OS recognition: Apple Speech (macOS), Windows.Media.SpeechRecognition (Windows)
+  apps.rs      frontmost app (NSWorkspace / foreground window exe) → writing context → style
+  updater.rs   background update check/download (tauri-plugin-updater), install on restart or quit
   local_stt.rs bundled Whisper tiny.en via whisper.cpp: loaded at launch, length-sized encoder context, freed at exit
   vad.rs       energy VAD (silence trim / "nothing said"), WAV encoding, phantom-phrase filter
   chatgpt_stt.rs free ChatGPT-plan speech-to-text through Codex's sign-in (backend-api/transcribe), refresh via codex

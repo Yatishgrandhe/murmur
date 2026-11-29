@@ -1,6 +1,7 @@
 //! Persistent settings + dictation history (JSON in the app config dir). API keys live in the OS keychain.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +28,14 @@ pub struct Settings {
     /// "chatgpt" (through Codex's ChatGPT sign-in) or "system" (the OS's built-in recognizer).
     /// A new field name, so every install starts on "local".
     pub voice: String,
+    /// Pick the writing style from the app being dictated into (casual in Slack, email format in
+    /// Mail...). Off: always `style`.
+    pub app_styles: bool,
+    /// Per-context style overrides ("chat" → "polished"; "main" = use `style`). Contexts missing
+    /// here use apps::default_style.
+    pub context_styles: HashMap<String, String>,
+    /// Check GitHub Releases for a new version and install it.
+    pub auto_update: bool,
     /// Words / names the speech model and the rewriter must spell exactly.
     pub dictionary: Vec<String>,
     pub restore_clipboard: bool,
@@ -54,6 +63,9 @@ impl Default for Settings {
             anthropic_model: "claude-haiku-5-5".into(),
             openai_model: "gpt-5-mini".into(),
             voice: "local".into(),
+            app_styles: true,
+            context_styles: HashMap::new(),
+            auto_update: true,
             dictionary: vec![],
             restore_clipboard: false,
             sounds: true,
@@ -81,6 +93,11 @@ pub struct HistoryItem {
     pub provider: String,
     pub seconds: f32,
     pub ms: u64,
+    /// App the text went into ("Slack") and the style used, when known.
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub style: String,
 }
 
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {

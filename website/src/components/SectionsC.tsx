@@ -83,13 +83,11 @@ export function Permissions({ os }: { os: OS }) {
   const mac = os === 'mac';
   const rows: { name: string; why: ReactNode; tag?: string }[] = mac
     ? [
-        { name: 'Microphone', why: 'So it can hear you while you hold the shortcut.' },
-        { name: 'Speech Recognition', why: 'So macOS can turn what you said into text.' },
+        { name: 'Microphone', why: 'So it can hear you while you hold the shortcut. Speech becomes text on your Mac, so there’s no Speech Recognition permission.' },
         { name: 'Accessibility', tag: 'Optional', why: <>So it can paste for you. Without it, the text waits on the clipboard and you press <Keys keys={PASTE.mac} /> yourself.</> },
       ]
     : [
-        { name: 'Microphone for desktop apps', why: 'So it can hear you while you hold the shortcut.' },
-        { name: 'Online speech recognition', why: 'So Windows can turn what you said into text. It sends the audio you dictate to Microsoft.' },
+        { name: 'Microphone for desktop apps', why: 'So it can hear you while you hold the shortcut. Speech becomes text on your PC, so nothing goes to Microsoft.' },
       ];
   return (
     <section className="sec sec--light perms" id="permissions">
@@ -147,7 +145,7 @@ export function Install({ os, onOs }: { os: OS; onOs: (o: OS) => void }) {
   const macSteps: Step[] = [
     {
       h: 'Download',
-      body: <>{exe.dmg ? fileLink(exe.dmg.url) : <a className="link" href="https://github.com/Yatishgrandhe/murmur/releases/latest">the .dmg</a>}, about {exe.dmg?.size ?? '4 MB'}, from the latest release.</>,
+      body: <>{exe.dmg ? fileLink(exe.dmg.url) : <a className="link" href="https://github.com/Yatishgrandhe/murmur/releases/latest">the .dmg</a>}, about {exe.dmg?.size ?? '35 MB'}, from the latest release. After this, Murmur updates itself.</>,
     },
     {
       h: 'Drag it into Applications',
@@ -171,7 +169,7 @@ export function Install({ os, onOs }: { os: OS; onOs: (o: OS) => void }) {
     },
     {
       h: 'Allow and connect',
-      body: <>Setup asks for the microphone and Online speech recognition, then connects your AI, one button at a time.</>,
+      body: <>Setup asks for the microphone, then connects your AI, one button at a time.</>,
     },
     {
       h: 'Find it in the tray',
@@ -190,15 +188,15 @@ export function Install({ os, onOs }: { os: OS; onOs: (o: OS) => void }) {
       <div className="wrap steps-inner">
         <div className="steps-head">
           <h2>Install it</h2>
-          <p className="body">The app is under 10 MB, and that’s everything.</p>
+          <p className="body">About 35 MB with the speech model. That’s everything, and it updates itself from here on.</p>
           <Segmented label="Operating system" value={os} onChange={onOs} options={[{ id: 'mac', label: <><AppleGlyph size={14} /> macOS</> }, { id: 'windows', label: <><WindowsGlyph size={14} /> Windows</> }]} />
         </div>
         <AnimatePresence mode="wait" initial={false}>
           <motion.div key={os} initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: 0.2 }}>
             <Steps steps={mac ? macSteps : winSteps} />
             <dl className="install-facts">
-              <div><dt>Nothing else</dt><dd>No voice models, runtimes or background services.{!mac && ' It uses the WebView2 that comes with Windows 11 and current Windows 10.'}</dd></div>
-              <div><dt>Reinstalling?</dt><dd>Setup skips the steps you’ve already done.</dd></div>
+              <div><dt>Nothing else</dt><dd>No extra downloads, runtimes or background services: the speech model is already inside.{!mac && ' It uses the WebView2 that comes with Windows 11 and current Windows 10.'}</dd></div>
+              <div><dt>Updating?</dt><dd>Murmur updates itself and keeps your permissions. Reinstalling? Setup skips the steps you’ve already done.</dd></div>
               <div><dt>Tidy up</dt><dd>Afterwards, Murmur offers to move the installer in Downloads to the {mac ? 'Trash' : 'Recycle Bin'}. Only if you click.</dd></div>
             </dl>
             <details className="build">

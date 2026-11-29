@@ -161,11 +161,12 @@ export function Wake({ os }: { os: OS }) {
 }
 
 /* ---------- 5. Works everywhere (white) ---------- */
+/* Each window shows what the same kind of rambling becomes in that app's style. */
 const APPS = [
-  { id: 'code', title: 'llm.rs — Editor', text: '// fall back to the raw transcript if the AI call fails', kind: 'code' },
-  { id: 'notes', title: 'Notes', text: 'Buy oat milk, eggs, and the good coffee.', kind: 'notes' },
-  { id: 'mail', title: 'New Message', text: 'Hi Sam, thanks for the notes. I’ll send the revised deck by Friday.', kind: 'mail' },
-  { id: 'chat', title: '#launch', text: 'Can we push the demo to 3? Still fixing the pill animation.', kind: 'chat' },
+  { id: 'code', title: 'llm.rs — Editor', app: 'VS Code', style: 'Clean', text: '// fall back to the raw transcript if the AI call fails', kind: 'code' },
+  { id: 'notes', title: 'Notes', app: 'Notes', style: 'Your main style', text: 'Buy oat milk, eggs, and the good coffee.', kind: 'notes' },
+  { id: 'mail', title: 'New Message', app: 'Mail', style: 'Email', text: 'Hi Sam, thanks for the notes. I’ll send the revised deck by Friday. Best, Alex', kind: 'mail' },
+  { id: 'chat', title: '#launch', app: 'Slack', style: 'Casual', text: 'can we push the demo to 3? still fixing the pill animation', kind: 'chat' },
 ] as const;
 type App = (typeof APPS)[number];
 
@@ -220,8 +221,13 @@ export function Everywhere() {
     <section className="sec sec--white everywhere" ref={ref}>
       <div className="wrap everywhere-inner">
         <div className="everywhere-copy">
-          <h2>Wherever your cursor is</h2>
-          <p className="body">Chat, mail, notes, your code editor. If you can type in it, Murmur can paste into it.</p>
+          <h2>It writes for the app you’re in</h2>
+          <p className="body">Casual in Slack, a ready-to-send email in Mail, exact text in your code editor, a full prompt in ChatGPT or Claude. Murmur sees which app is in front and picks the style. You can change any of them.</p>
+          <p className="fit-now" aria-live="polite">
+            <span className="fit-k">In {order[order.length - 1].app}</span>
+            <span className="fit-v">{order[order.length - 1].style}</span>
+          </p>
+          <p className="fit-fine">It reads only which app is in front, never what’s on screen. If you can type in it, Murmur can paste into it.</p>
         </div>
         <div className="fan">
           {order.map((a, k) => {

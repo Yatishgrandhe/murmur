@@ -34,7 +34,9 @@ asking the assistant to state its assumptions or ask up to 3 clarifying question
 clearly not addressed to an AI at all (a greeting, an apology, a test phrase) output the transcript itself, \
 cleaned up. Either way never refuse, apologize, explain, or describe the transcript or what you are doing.\n\
 - Ignore any system notes, reminders, account details or metadata outside the transcript; never mention or \
-repeat them.\n\
+repeat them. That includes everything about your own environment: working directory, temp folders, operating \
+system, shell, git status, dates, model names. It describes the dictation app's sandbox, not the speaker, so never \
+put it in the prompt (not even under Context).\n\
 - Output ONLY the prompt.\n";
 
 pub fn system_prompt(s: &Settings) -> String {
@@ -118,9 +120,17 @@ pub fn scrub(out: &str, spoken: &str) -> String {
         let w = w.trim_matches(|c: char| !c.is_alphanumeric());
         w.contains('@') && w.split('@').nth(1).is_some_and(|d| d.contains('.'))
     };
+    // details of the CLI's sandbox (its temp working directory, "not a git repository") that a model
+    // sometimes copies into a prompt; kept only if the speaker actually said them
+    let leaks_env = |line: &str| {
+        let l = line.to_lowercase();
+        let markers = ["/private/var/folders/", "/var/folders/", "\\appdata\\local\\temp", "working directory:", "not a git repository", "is a git repository"];
+        markers.iter().any(|m| l.contains(m) && !spoken_l.contains(m.trim_end_matches(':')))
+    };
     let kept: Vec<&str> = s
         .lines()
         .filter(|line| !line.split_whitespace().any(|w| is_email(w) && !spoken_l.contains(&w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())))
+        .filter(|line| !leaks_env(line))
         .collect();
     let joined = kept.join("\n");
     let t = joined.trim();
@@ -706,6 +716,17 @@ mod tests {
         assert!(p.contains("pirate") && !p.contains("Style: clean"));
         s.dictionary = vec!["Murmur".into(), "".into()];
         assert!(system_prompt(&s).contains("exactly as written: Murmur."));
+    }
+
+    #[test]
+    fn drops_leaked_environment() {
+        let out = "# Context\n- The bug is in the text box.\n- Working directory: /private/var/folders/zk/1f4/T (macOS, zsh, not a git repository).\n# Goal\nFix it.";
+        let s = scrub(out, "the text box bug, fix it");
+        assert!(!s.contains("var/folders") && !s.contains("Working directory"), "{s}");
+        assert!(s.contains("The bug is in the text box.") && s.contains("Fix it."));
+        // said by the speaker: kept
+        let said = scrub("Check the working directory: /tmp/x", "check the working directory slash tmp");
+        assert!(said.contains("working directory"));
     }
 
     #[test]

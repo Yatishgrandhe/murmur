@@ -41,7 +41,7 @@ export function YourAi({ os }: { os: OS }) {
             <p>From letting go of the key to text in the box. Measured on an M4 MacBook with Claude Haiku.</p>
           </div>
         </div>
-        <p className="ai-quiet">No API key or extra subscription needed: connect Claude Code or Codex once and Murmur uses that. Speech-to-text is built into macOS and Windows, so the app is under 10 MB with nothing else to download. If the AI is down or you hit a limit, you get the plain transcript instead of nothing.</p>
+        <p className="ai-quiet">No API key or extra subscription needed: connect Claude Code or Codex once and Murmur uses that. Speech-to-text runs on your computer with a small Whisper model that comes in the installer, so there’s nothing else to download and no audio leaves your machine. If the AI is down or you hit a limit, you get the plain transcript instead of nothing.</p>
       </div>
     </section>
   );
@@ -105,17 +105,9 @@ export function Privacy({ os }: { os: OS }) {
           <div className="privacy-pill"><Pill state="listen" text="um so tell john I’m like running ten min late" level={0.7} /></div>
         </div>
         <ul className="privacy-facts">
-          {mac ? (
-            <li><b>Speech to text on your Mac.</b> Apple’s speech recognition runs on the Mac itself when your Mac supports on-device recognition.</li>
-          ) : (
-            <li><b>Speech to text by Microsoft.</b> Windows dictation uses Microsoft’s online speech recognition, so the audio you dictate goes to Microsoft.</li>
-          )}
+          <li><b>Speech to text on your {mac ? 'Mac' : 'PC'}.</b> A Whisper model that ships with Murmur turns your voice into text offline. Your audio never leaves the computer.</li>
           <li><b>Text to the AI.</b> Only the transcript, never the audio, goes to Claude or ChatGPT for the rewrite.</li>
-          {mac ? (
-            <li><b>Kept on this Mac.</b> History holds transcripts, never audio. API keys, if you use them, sit in the Keychain.</li>
-          ) : (
-            <li><b>Wake word stays local.</b> Windows’ offline phrase recognizer listens for “Hey Murmur”, so background audio isn’t uploaded.</li>
-          )}
+          <li><b>Kept on this {mac ? 'Mac' : 'PC'}.</b> History holds transcripts, never audio. The wake word is checked offline, so background audio isn’t uploaded.</li>
         </ul>
       </div>
     </section>
@@ -125,11 +117,11 @@ export function Privacy({ os }: { os: OS }) {
 /* ---------- 10. FAQ + final CTA (black) ---------- */
 const faq = (os: OS): [string, React.ReactNode][] => [
   ['Is it actually free?', 'Yes, it’s open source under Apache-2.0. With Claude or ChatGPT it rides on the plan you already pay for, with no API key. Turn rewriting off and it costs nothing at all.'],
-  ['Is there a voice model to download?', `No. Murmur uses the speech recognition built into ${os === 'mac' ? 'macOS' : 'Windows'}. The app is under 10 MB and nothing else gets installed.`],
+  ['Is there a voice model to download?', 'No. A 32 MB Whisper model comes inside the installer and runs on your computer: a few seconds of speech take well under a second, even offline. Nothing else gets installed.'],
+  ['How do updates work?', 'Murmur checks GitHub for new versions, downloads them in the background and installs them when you restart or quit it. Your settings and permissions carry over, so you don’t set anything up again. You can turn it off in Murmur › Shortcut.'],
+  ['Does it change how it writes per app?', 'Yes, if you want. Murmur notices which app is in front (Slack, Mail, VS Code, ChatGPT…) and picks a style for it: casual, email, exact, a full prompt. Change or turn off any of it under AI Rewrite.'],
   ['Does Murmur see my Claude or ChatGPT password?', 'No. You sign in on claude.ai or chatgpt.com in your own browser, through Claude Code or Codex. Murmur never sees your password or tokens.'],
-  ['Does my audio go anywhere?', os === 'mac'
-    ? 'On a Mac, speech becomes text on the Mac itself when on-device recognition is available. Claude or ChatGPT only ever get the transcript.'
-    : 'Yes, to Microsoft: Windows dictation uses its online speech recognition. Claude or ChatGPT only ever get the transcript. The wake word is checked offline.'],
+  ['Does my audio go anywhere?', `No. Speech becomes text on your ${os === 'mac' ? 'Mac' : 'PC'} with the bundled model. Claude or ChatGPT only ever get the transcript, for the rewrite. You can switch Voice to ChatGPT or the built-in recognizer if you prefer.`],
   ['I lost what I said', <>It’s still on the clipboard. Press <Keys keys={PASTE[os]} /> to paste the last dictation, even if no text field had focus.</>],
   ['The shortcut does nothing', 'Another app probably owns it. Open Murmur › Shortcut, click the keys and press a new combination.'],
   ['Intel Mac? Linux?', 'Not in the prebuilt releases yet. You can build from source.'],
@@ -165,7 +157,7 @@ export function Finale({ os }: { os: OS }) {
         <div className="final">
           <img src="./murmur-logo.png" width={64} height={64} alt="" />
           <h2>Download Murmur</h2>
-          <p className="body">Free for macOS and Windows. Under 10 MB.</p>
+          <p className="body">Free for macOS and Windows. About 35 MB, speech model included. Updates itself.</p>
           <DownloadButtons os={os} />
           <a className="link" href={REPO} target="_blank" rel="noreferrer">Source on GitHub ›</a>
         </div>

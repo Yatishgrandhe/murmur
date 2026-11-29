@@ -4,6 +4,7 @@
 //! mode) → Whisper transcribes on-device → Claude / ChatGPT rewrites → pasted into the
 //! focused app. Esc cancels.
 
+pub mod apps;
 pub mod audio;
 pub mod chatgpt_stt;
 pub mod cli;
@@ -14,6 +15,7 @@ pub mod perms;
 pub mod settings;
 pub mod setup;
 pub mod stt;
+pub mod updater;
 pub mod vad;
 pub mod wake;
 
@@ -44,10 +46,15 @@ struct Session {
     /// Windows: the OS recognizer's own live session (macOS transcribes the recording instead).
     live: Option<Result<stt::Live, String>>,
     started: Instant,
+    /// App in front when the dictation began, and the writing style chosen for it.
+    app: apps::Frontmost,
+    style: String,
 }
 
 pub struct Core {
     settings: Mutex<Settings>,
+    /// Name of the app the current dictation goes into (for history).
+    last_app: Mutex<String>,
     mode: Mutex<Mode>,
     session: Mutex<Option<Session>>,
     history: Mutex<Vec<HistoryItem>>,
@@ -145,7 +152,10 @@ fn on_release(app: &AppHandle) {
 }
 
 fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
-    let s = c.settings.lock().clone();
+    let mut s = c.settings.lock().clone();
+    // the app the text will go into decides the style (before the rewriter warms up with it)
+    let front = apps::frontmost();
+    s.style = apps::style_for(&s, &front);
     if c.test_audio.lock().is_none() {
         // Permissions are only ever requested from the setup window, after explaining them,
         // so a key press with something missing opens setup instead of a surprise prompt.
@@ -212,7 +222,8 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
     } else {
         stt::start_live(&s.language, &s.dictionary)
     };
-    *c.session.lock() = Some(Session { rec, pending, live, started: Instant::now() });
+    report("target_app", serde_json::json!({"context": apps::context_of(&front), "style": s.style}));
+    *c.session.lock() = Some(Session { rec, pending, live, started: Instant::now(), style: s.style.clone(), app: front });
 }
 
 fn finish(app: &AppHandle, c: &Arc<Core>) {
@@ -264,7 +275,9 @@ fn cancel_with(app: &AppHandle, msg: &str) {
 }
 
 fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
-    let s = c.settings.lock().clone();
+    let mut s = c.settings.lock().clone();
+    s.style = sess.style.clone();
+    *c.last_app.lock() = sess.app.name.clone();
     if s.sounds {
         audio::blip(audio::Blip::Stop);
     }
@@ -388,7 +401,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
     let detail = if copied && warning.is_none() { Some("copied".to_string()) } else { warning };
     emit_phase(app, "done", Some(text.clone()), detail, false);
 
-    let item = HistoryItem { ts: now_ms(), raw, text, provider: used, seconds, ms: t0.elapsed().as_millis() as u64 };
+    let item = HistoryItem { ts: now_ms(), raw, text, provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone() };
     let mut h = c.history.lock();
     h.insert(0, item);
     h.truncate(500);
@@ -494,7 +507,10 @@ fn on_wake(app: &AppHandle, c: &Arc<Core>, rest: String) {
             *m = Mode::Processing;
         }
         position_overlay(app);
-        let s = c.settings.lock().clone();
+        let mut s = c.settings.lock().clone();
+        let front = apps::frontmost();
+        s.style = apps::style_for(&s, &front);
+        *c.last_app.lock() = front.name.clone();
         if s.sounds {
             audio::blip(audio::Blip::Stop);
         }
@@ -772,6 +788,33 @@ fn show_main(app: &AppHandle, section: Option<&str>) {
 // ───────────────────────────── commands ─────────────────────────────
 
 #[tauri::command]
+fn update_status() -> updater::Status {
+    updater::status()
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> updater::Status {
+    tauri::async_runtime::spawn_blocking(move || updater::check(&app)).await.unwrap_or_else(|_| updater::status())
+}
+
+/// Installs a downloaded update and restarts Murmur (refused mid-dictation).
+#[tauri::command]
+fn install_update(app: AppHandle, c: CoreRef) -> Result<(), String> {
+    if *c.mode.lock() != Mode::Idle {
+        return Err("Finish the dictation first.".into());
+    }
+    if !updater::is_ready() {
+        return Err("No update has been downloaded yet.".into());
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = updater::install_and_restart(&app) {
+            report("error", serde_json::json!(e));
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
 fn get_state(c: CoreRef, app: AppHandle) -> serde_json::Value {
     serde_json::json!({
         "settings": *c.settings.lock(),
@@ -783,6 +826,8 @@ fn get_state(c: CoreRef, app: AppHandle) -> serde_json::Value {
         "defaultShortcut": settings::default_shortcut(),
         "launchAtLogin": app.autolaunch().is_enabled().unwrap_or(false),
         "version": app.package_info().version.to_string(),
+        "update": updater::status(),
+        "contexts": apps::CONTEXTS.iter().map(|(id, label)| serde_json::json!({"id": id, "label": label, "default": apps::default_style(id)})).collect::<Vec<_>>(),
     })
 }
 
@@ -1030,6 +1075,7 @@ pub fn run() {
     let history: Vec<HistoryItem> = settings::load(&history_path());
     let state = Arc::new(Core {
         settings: Mutex::new(settings),
+        last_app: Mutex::new(String::new()),
         mode: Mutex::new(Mode::Idle),
         session: Mutex::new(None),
         history: Mutex::new(history),
@@ -1058,7 +1104,11 @@ pub fn run() {
                 .build(),
         )
         .manage(state.clone())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            update_status,
+            check_update,
+            install_update,
             get_state,
             save_settings,
             provider_status,
@@ -1094,6 +1144,10 @@ pub fn run() {
         })
         .setup(move |app| {
             local_stt::init(app.path().resource_dir().ok());
+            {
+                let c = state.clone();
+                updater::start(app.handle().clone(), move || c.settings.lock().auto_update);
+            }
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
@@ -1143,7 +1197,8 @@ pub fn run() {
             let prompt_mode = CheckMenuItem::with_id(app, "prompt", "Prompt Mode: turn speech into AI prompts", true, prompt_on, None::<&str>)?;
             let prompt_item = prompt_mode.clone();
             let quit = MenuItem::with_id(app, "quit", "Quit Murmur", true, Some("CmdOrCtrl+Q"))?;
-            let menu = Menu::with_items(app, &[&dictate, &prompt_mode, &PredefinedMenuItem::separator(app)?, &open, &history, &PredefinedMenuItem::separator(app)?, &quit])?;
+            let update = MenuItem::with_id(app, "update", "Check for Updates…", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&dictate, &prompt_mode, &PredefinedMenuItem::separator(app)?, &open, &history, &update, &PredefinedMenuItem::separator(app)?, &quit])?;
             TrayIconBuilder::with_id("murmur")
                 // macOS: monochrome template that adapts to the menu bar; elsewhere: the color icon
                 .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") {
@@ -1175,6 +1230,22 @@ pub fn run() {
                     }
                     "open" => show_main(app, None),
                     "history" => show_main(app, Some("history")),
+                    "update" => {
+                        if updater::is_ready() && *core(app).mode.lock() == Mode::Idle {
+                            let a = app.clone();
+                            std::thread::spawn(move || {
+                                if let Err(e) = updater::install_and_restart(&a) {
+                                    report("error", serde_json::json!(e));
+                                }
+                            });
+                        } else {
+                            show_main(app, Some("home"));
+                            let a = app.clone();
+                            std::thread::spawn(move || {
+                                updater::check(&a);
+                            });
+                        }
+                    }
                     "dictate" => {
                         let c = core(app);
                         let mut m = c.mode.lock();
@@ -1187,7 +1258,10 @@ pub fn run() {
                             finish(app, &c);
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        updater::install_on_quit();
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .build(app)?;

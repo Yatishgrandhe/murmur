@@ -304,6 +304,10 @@ h3 { font-weight: 600; }
 /* ================= 5. Everywhere: a neat fan ================= */
 .everywhere-inner { display: grid; grid-template-columns: minmax(0, 0.42fr) minmax(0, 1fr); gap: clamp(24px, 3vw, 48px); height: 100%; align-items: center; }
 .everywhere-copy .body { margin-top: 16px; max-width: 20em; }
+.fit-now { display: inline-flex; align-items: center; gap: 10px; margin-top: 22px; padding: 6px 6px 6px 14px; border-radius: var(--r-pill); background: var(--n5); border: var(--line-light); font-size: 15px; }
+.fit-k { color: var(--n2); }
+.fit-v { padding: 5px 12px; border-radius: var(--r-pill); background: var(--blue); color: var(--n6); font-weight: 600; transition: background .3s; }
+.fit-fine { margin-top: 14px; max-width: 22em; color: var(--n3); font-size: 13px; line-height: 1.45; }
 .fan { position: relative; height: 100%; max-height: 640px; }
 .fan-slot { position: absolute; left: 0; top: 0; width: calc(100% - 120px); height: calc(100% - 120px); padding: 0; text-align: left; border-radius: var(--r-lg); }
 .fan-slot:not(.is-front), .fan-slot:not(.is-front) .win { cursor: pointer; }
