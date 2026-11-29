@@ -1,8 +1,9 @@
 //! In-app updates from GitHub Releases (Tauri's updater: signed packages, `latest.json` manifest).
 //!
-//! Murmur checks 20 s after launch and then every 6 hours (when auto-update is on), downloads a
-//! new version quietly, and installs it when the user clicks "Restart to update" or quits Murmur
-//! from the menu bar, never in the middle of a dictation. Releases are signed with the same
+//! Fully automatic (when auto-update is on): Murmur checks 20 s after launch and then every hour,
+//! downloads a new version quietly, and installs it by itself as soon as Murmur is idle (no
+//! dictation running or in the last 2 minutes, settings window closed), then reopens in the menu
+//! bar. "Restart to update" and quitting install it sooner. Releases are signed with the same
 //! certificate, so macOS keeps Murmur's permissions across the update.
 
 use parking_lot::Mutex;
@@ -40,17 +41,31 @@ pub fn is_ready() -> bool {
     READY.lock().is_some()
 }
 
-/// Background loop: first check shortly after launch, then every 6 hours.
-pub fn start(app: AppHandle, enabled: impl Fn() -> bool + Send + 'static) {
+const CHECK_EVERY: Duration = Duration::from_secs(3600);
+
+/// Background loop: first check 20 s after launch, then hourly; once an update is downloaded,
+/// install it the first time `idle()` says Murmur isn't being used.
+pub fn start(app: AppHandle, enabled: impl Fn() -> bool + Send + 'static, idle: impl Fn() -> bool + Send + 'static) {
     std::thread::Builder::new()
         .name("murmur-updater".into())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(20));
+            let mut next_check = std::time::Instant::now();
             loop {
-                if enabled() && !is_ready() {
-                    check(&app);
+                if enabled() {
+                    if !is_ready() && std::time::Instant::now() >= next_check {
+                        check(&app);
+                        next_check = std::time::Instant::now() + CHECK_EVERY;
+                    }
+                    if is_ready() && idle() {
+                        crate::report("update_auto_install", serde_json::json!(status().version));
+                        if let Err(e) = install_and_restart(&app) {
+                            crate::report("update_error", serde_json::json!(e));
+                            set(&app, Status { state: "error", error: Some(e), ..Default::default() });
+                        }
+                    }
                 }
-                std::thread::sleep(Duration::from_secs(6 * 3600));
+                std::thread::sleep(Duration::from_secs(30));
             }
         })
         .ok();
@@ -124,7 +139,37 @@ pub fn install_and_restart(app: &AppHandle) -> Result<bool, String> {
     // free the speech model first (whisper.cpp's Metal backend aborts if it's alive at exit)
     crate::local_stt::shutdown();
     update.install(bytes).map_err(|e| format!("Couldn't install the update: {e}"))?;
-    app.restart();
+    // Windows never gets here: the installer closes Murmur and reopens it when it's done
+    relaunch(app);
+}
+
+/// Reopens Murmur after an update. macOS: a detached helper waits until this process has fully
+/// exited, then opens the app in the background (opening it while we're still running would hit
+/// the single-instance check, and the new copy would quit). The first launch after an update
+/// stays in the menu bar either way.
+fn relaunch(app: &AppHandle) -> ! {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = std::env::current_exe().ok().and_then(|p| p.ancestors().nth(3).map(|b| b.to_path_buf()));
+        if let Some(bundle) = bundle.filter(|b| b.extension().is_some_and(|e| e == "app")) {
+            let spawned = std::process::Command::new("/bin/sh")
+                .args(["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open -g \"$2\" --args --background", "murmur-relaunch"])
+                .arg(std::process::id().to_string())
+                .arg(&bundle)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if spawned.is_ok() {
+                app.exit(0);
+                // app.exit returns once the event loop is told to stop; don't fall through
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    app.restart()
 }
 
 /// Quitting with an update downloaded: install it so the next launch is the new version.

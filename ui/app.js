@@ -278,8 +278,8 @@ function renderUpdate() {
   if (!show) return;
   $('#updTitle').textContent = u.state === 'ready' ? `Murmur ${u.version} is ready` : `Downloading Murmur ${u.version}…`;
   $('#updText').textContent = u.state === 'ready'
-    ? 'Restart now, or it installs the next time you quit Murmur. Your permissions and settings stay.'
-    : `${u.progress ?? 0}% · it installs when you restart Murmur.`;
+    ? 'It installs by itself the next time you’re not using Murmur, or restart now. Your permissions and settings stay.'
+    : `${u.progress ?? 0}% · it installs by itself when you’re not using Murmur.`;
   $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
 }
 $('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };

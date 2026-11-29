@@ -29,8 +29,8 @@ what you meant to type, and pastes it into the app you're in: Slack, Gmail, VS C
 - **Writes for the app you're in.** Casual in Slack, a ready-to-send email in Mail, exact text in VS Code or the
   terminal, a full prompt in ChatGPT or Claude. Murmur reads only which app is in front (never what's on screen) and
   picks the style; change or turn off any of it under AI Rewrite.
-- **Updates itself.** New versions download in the background and install when you restart or quit Murmur. Every
-  release is signed with the same certificate, so your permissions and settings carry over.
+- **Updates itself.** Murmur checks every hour, downloads new versions in the background and installs them by itself
+  when you're not dictating. Every release is signed with the same certificate, so permissions and settings carry over.
 - **Small.** The installer is about 35 MB, almost all of it the speech model.
 
 ## Install
@@ -91,11 +91,13 @@ dictation used.
 
 ### Updates
 
-Murmur checks `releases/latest/download/latest.json` 20 seconds after launch and every 6 hours, downloads a new version
-in the background (verified against the update-signing key built into the app) and installs it when you click
-**Restart to update** on Home, choose **Check for Updates…** in the menu bar, or quit Murmur. It never restarts in the
-middle of a dictation. Turn it off under Shortcut → **Update automatically**. Versions before 0.7.0 don't have the
-updater, so install 0.7.0 by hand once.
+Murmur checks `releases/latest/download/latest.json` 20 seconds after launch and every hour, downloads a new version
+in the background (verified against the update-signing key built into the app) and installs it **by itself** once
+Murmur is idle: no dictation running or in the last 2 minutes, settings window closed. It then reopens quietly in the
+menu bar (on macOS a small helper waits for the old process to exit first, so the single-instance check doesn't stop
+the new one). **Restart to update** on Home, **Check for Updates…** in the menu bar, or quitting install it sooner.
+Turn it off under Shortcut → **Update automatically**. Versions before 0.7.0 don't have the updater (install 0.7.x by
+hand once), and 0.7.0/0.7.1 install only on restart or quit, so their first hop to 0.7.2 needs one of those.
 
 ### Speech recognition (Voice)
 

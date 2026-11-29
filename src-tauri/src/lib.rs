@@ -55,6 +55,8 @@ pub struct Core {
     settings: Mutex<Settings>,
     /// Name of the app the current dictation goes into (for history).
     last_app: Mutex<String>,
+    /// When Murmur was last used (a dictation started or finished): updates wait for a quiet moment.
+    last_active: Mutex<Instant>,
     mode: Mutex<Mode>,
     session: Mutex<Option<Session>>,
     history: Mutex<Vec<HistoryItem>>,
@@ -152,6 +154,7 @@ fn on_release(app: &AppHandle) {
 }
 
 fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
+    *c.last_active.lock() = Instant::now();
     let mut s = c.settings.lock().clone();
     // the app the text will go into decides the style (before the rewriter warms up with it)
     let front = apps::frontmost();
@@ -401,6 +404,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
     let detail = if copied && warning.is_none() { Some("copied".to_string()) } else { warning };
     emit_phase(app, "done", Some(text.clone()), detail, false);
 
+    *c.last_active.lock() = Instant::now();
     let item = HistoryItem { ts: now_ms(), raw, text, provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone() };
     let mut h = c.history.lock();
     h.insert(0, item);
@@ -1076,6 +1080,7 @@ pub fn run() {
     let state = Arc::new(Core {
         settings: Mutex::new(settings),
         last_app: Mutex::new(String::new()),
+        last_active: Mutex::new(Instant::now()),
         mode: Mutex::new(Mode::Idle),
         session: Mutex::new(None),
         history: Mutex::new(history),
@@ -1146,7 +1151,18 @@ pub fn run() {
             local_stt::init(app.path().resource_dir().ok());
             {
                 let c = state.clone();
-                updater::start(app.handle().clone(), move || c.settings.lock().auto_update);
+                let (c2, h) = (state.clone(), app.handle().clone());
+                updater::start(
+                    app.handle().clone(),
+                    move || c.settings.lock().auto_update,
+                    // idle: nothing in progress, no dictation for 2 minutes, settings window closed
+                    move || {
+                        *c2.mode.lock() == Mode::Idle
+                            && c2.session.lock().is_none()
+                            && c2.last_active.lock().elapsed() > Duration::from_secs(120)
+                            && !h.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false))
+                    },
+                );
             }
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -1294,7 +1310,8 @@ pub fn run() {
             let first_run = { !state.settings.lock().onboarded };
             // Opened by the user → show the window. Started at login (--background) or by a
             // self-test → stay quietly in the menu bar unless setup isn't finished.
-            let background = std::env::args().any(|a| a == "--background") || std::env::var_os("MURMUR_SELFTEST").is_some();
+            // ...and right after an update installed itself, so it stays quiet in the menu bar
+            let background = std::env::args().any(|a| a == "--background") || std::env::var_os("MURMUR_SELFTEST").is_some() || updated;
             if first_run || !background {
                 show_main(&handle, None);
             }
