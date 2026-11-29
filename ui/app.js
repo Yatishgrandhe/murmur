@@ -14,7 +14,7 @@ const mock = (() => {
     { ts: now - 9e7, raw: 'ok sounds good', text: 'Ok, sounds good', provider: 'off', seconds: 1.1, ms: 310 },
   ];
   return {
-    get_state: () => ({ settings: s, history, platform: 'macos', vibrancy: false, defaultShortcut: 'Alt+Space', launchAtLogin: false, version: '0.4.0',
+    get_state: () => ({ settings: s, history, platform: 'macos', vibrancy: false, defaultShortcut: 'Alt+Space', launchAtLogin: false, version: '0.7.4',
       speech: { engine: 'local', ready: true, can_request: false, on_device: true, detail: 'Whisper tiny.en on this computer' },
       systemSpeech: { engine: 'apple', ready: true, can_request: false, on_device: true, detail: 'Apple speech recognition, on this Mac' },
       update: { state: location.hash.includes('update') ? 'ready' : 'current', version: location.hash.includes('update') ? '0.7.1' : null },
@@ -138,7 +138,8 @@ function renderHome() {
   const w = h.reduce((n, i) => n + words(i.text), 0);
   $('#stWords').textContent = w.toLocaleString();
   const savedMin = Math.max(0, w / 40 - w / 150);   // typing ~40 wpm vs speaking ~150 wpm
-  $('#stSaved').textContent = savedMin >= 60 ? `${(savedMin / 60).toFixed(1)}h` : `${Math.round(savedMin)}m`;
+  // under a minute, show seconds: a fresh install with a few dictations shouldn't read "0m"
+  $('#stSaved').textContent = savedMin >= 60 ? `${(savedMin / 60).toFixed(1)}h` : savedMin >= 1 ? `${Math.round(savedMin)}m` : `${Math.round(savedMin * 60)}s`;
   const recent = h.filter(i => i.provider !== 'off').slice(0, 20);
   $('#stSpeed').textContent = recent.length ? `${(recent.reduce((n, i) => n + i.ms, 0) / recent.length / 1000).toFixed(1)}s` : '–';
   $('#recent').innerHTML = h.length ? h.slice(0, 4).map(itemHTML).join('') : `<div class="empty"><b>Nothing yet</b>Your dictations will show up here.</div>`;
@@ -533,7 +534,10 @@ function watchPerms(on) {
   clearInterval(permPoll);
   if (on) permPoll = setInterval(async () => { const before = JSON.stringify(perms); perms = await invoke('permissions'); if (JSON.stringify(perms) !== before) renderOb(); }, 1500);
 }
-const PERM_INFO = () => isMac() ? [
+// The OS speech permission only matters when the OS recognizer does the transcribing (the bundled
+// model and ChatGPT don't need it), so setup only asks for it then.
+const PERM_INFO = () => PERM_ALL().filter(([k]) => k !== 'speech' || (st.speech?.engine || 'system') === 'system');
+const PERM_ALL = () => isMac() ? [
   ['mic', 'Microphone', 'So Murmur can hear you, only while you hold the shortcut (or while the wake word is on, if you turn it on).'],
   ['speech', 'Speech Recognition', "Apple's built-in speech-to-text turns your voice into words, on this Mac when it can."],
   ['accessibility', 'Accessibility', "Lets Murmur press ⌘V to paste where your cursor is. Optional: without it, text is copied and you paste it yourself."],
@@ -549,7 +553,7 @@ function renderOb() {
   const b = $('#obBody');
   const next = (label = 'Continue', extra = '') => `<div class="ob-actions">${extra}<button class="btn primary" id="obNext">${label}</button></div>`;
   if (step === 'welcome') {
-    b.innerHTML = `<h1>Meet Murmur</h1><p>Talk in any app. Murmur turns your voice into clean, well-written text in about a second. Setup takes a minute: ${isMac() ? 'three' : 'two'} permissions and your AI account.</p>${next('Get started')}`;
+    b.innerHTML = `<h1>Meet Murmur</h1><p>Talk in any app. Murmur turns your voice into clean, well-written text in about a second. Setup takes a minute: ${['', 'one permission', 'two permissions', 'three permissions'][PERM_INFO().length]} and your AI account.</p>${next('Get started')}`;
   } else if (step === 'perms') {
     const pm = perms || {}, good = v => v === 'granted' || v === 'unknown';
     const rows = PERM_INFO().map(([k, name, why]) => {

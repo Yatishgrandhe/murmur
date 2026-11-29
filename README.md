@@ -61,8 +61,8 @@ a system prompt on its own, and if a key press finds something missing it opens 
 | Permission | macOS | Windows | Why |
 |---|---|---|---|
 | Microphone | System prompt (once) | Settings › Privacy & security › Microphone › *Let desktop apps access your microphone* | To hear you while you hold the shortcut, or while the wake word is on |
-| Speech recognition | System prompt (once) | Settings › Privacy & security › Speech › **Online speech recognition** | Turns your voice into text with the OS's built-in recognizer. On Windows this sends dictation audio to Microsoft |
-| Accessibility | System Settings › Privacy & Security › Accessibility | not needed | To press ⌘V for you. Optional: without it the text is copied and you paste it yourself |
+| Speech recognition | System prompt (once) | Settings › Privacy & security › Speech › **Online speech recognition** | Only for the **Built-in** voice engine (the OS's recognizer; on Windows it sends audio to Microsoft). The default bundled model doesn't need it, so setup doesn't ask |
+| Accessibility | System Settings › Privacy & Security › Accessibility | not needed | To press ⌘V for you, and to read the selected text for voice editing. Optional: without it the text is copied and you paste it yourself |
 
 Murmur never asks for Screen Recording, Full Disk Access, Input Monitoring, contacts or files.
 
@@ -88,6 +88,19 @@ front (its bundle id on macOS, its exe name on Windows) and uses that context's 
 
 Any other app uses your main style. With Prompt Mode on (menu bar), apps listed here still get their own style (a Slack message stays a message) and every other app gets a prompt. History shows which app and style each
 dictation used.
+
+### Editing selected text by voice
+
+Select text in any app, hold the shortcut and say what to change: "make this shorter", "fix the grammar", "translate
+to Spanish", "turn this into bullet points". The AI rewrites the selection and Murmur pastes the result over it. If
+what you say isn't an instruction, it replaces the selection with your words.
+
+- Murmur reads the selection only at the moment you press the shortcut: through Accessibility on macOS and UI
+  Automation on Windows. It never copies with ⌘C/Ctrl+C to find out (some editors copy the whole line when nothing is
+  selected). Password fields and Murmur's own window are skipped, and selections over 8,000 characters are ignored.
+- The selected text is sent only to the AI you chose, and the log records its length, never its contents.
+- If the AI fails, the selection is left exactly as it was.
+- Needs an AI provider (not "No rewrite") and Accessibility. Turn it off in **AI Rewrite → Edit selected text by voice**.
 
 ### Updates
 
@@ -236,6 +249,7 @@ src-tauri/src/
   audio.rs     mic capture thread, live levels for the waves, 16 kHz resampling, silence gate, UI chimes
   stt.rs       picks the speech engine; OS recognition: Apple Speech (macOS), Windows.Media.SpeechRecognition (Windows)
   apps.rs      frontmost app (NSWorkspace / foreground window exe) → writing context → style
+  selection.rs selected text for voice editing: macOS Accessibility (AXSelectedText), Windows UI Automation
   updater.rs   background update check/download (tauri-plugin-updater), install on restart or quit
   local_stt.rs bundled Whisper tiny.en via whisper.cpp: loaded at launch, length-sized encoder context, freed at exit
   vad.rs       energy VAD (silence trim / "nothing said"), WAV encoding, phantom-phrase filter
