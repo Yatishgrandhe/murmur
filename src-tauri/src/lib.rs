@@ -12,6 +12,7 @@ pub mod local_stt;
 pub mod llm;
 pub mod paste;
 pub mod perms;
+pub mod selection;
 pub mod settings;
 pub mod setup;
 pub mod stt;
@@ -49,6 +50,8 @@ struct Session {
     /// App in front when the dictation began, and the writing style chosen for it.
     app: apps::Frontmost,
     style: String,
+    /// Text that was selected when the shortcut was pressed: the speech says how to change it.
+    selection: Option<String>,
 }
 
 pub struct Core {
@@ -159,6 +162,12 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
     // the app the text will go into decides the style (before the rewriter warms up with it)
     let front = apps::frontmost();
     s.style = apps::style_for(&s, &front);
+    // Selected text + shortcut = voice editing ("make this shorter"). Read it now, while that app
+    // still has focus and the selection is what the user is looking at.
+    let selection = if s.voice_edit && s.provider != "off" && paste::accessibility_ok() { selection::selected_text() } else { None };
+    if selection.is_some() {
+        s.style = "edit".into();
+    }
     if c.test_audio.lock().is_none() {
         // Permissions are only ever requested from the setup window, after explaining them,
         // so a key press with something missing opens setup instead of a surprise prompt.
@@ -225,8 +234,9 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
     } else {
         stt::start_live(&s.language, &s.dictionary)
     };
-    report("target_app", serde_json::json!({"context": apps::context_of(&front), "style": s.style}));
-    *c.session.lock() = Some(Session { rec, pending, live, started: Instant::now(), style: s.style.clone(), app: front });
+    // the log gets the selection's length only, never its text
+    report("target_app", serde_json::json!({"context": apps::context_of(&front), "style": s.style, "selection_chars": selection.as_ref().map(|t| t.chars().count())}));
+    *c.session.lock() = Some(Session { rec, pending, live, started: Instant::now(), style: s.style.clone(), app: front, selection });
 }
 
 fn finish(app: &AppHandle, c: &Arc<Core>) {
@@ -285,7 +295,7 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
         audio::blip(audio::Blip::Stop);
     }
     let t0 = Instant::now();
-    let Session { rec, pending, live, .. } = sess;
+    let Session { rec, pending, live, selection, .. } = sess;
     let fail = |msg: String, pending: Result<llm::Pending, String>| {
         report("error", serde_json::json!(msg));
         if let Ok(p) = pending {
@@ -330,13 +340,45 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
         return;
     }
 
-    deliver(app, c, &s, raw, pending, seconds, t0);
+    deliver(app, c, &s, raw, pending, seconds, t0, selection);
 }
 
 /// Rewrites `raw` (if an AI is set up), types/copies the result, and records it in history.
-fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant) {
+/// With a `selection`, `raw` is an instruction for it and the result replaces the selected text.
+#[allow(clippy::too_many_arguments)]
+fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>) {
     let mut warning = None;
     let mut used = s.provider.clone();
+    if let Some(sel) = selection {
+        // Editing: never fall back to typing the instruction over the selection. If the AI can't
+        // answer, leave the selected text exactly as it was and say why.
+        let label = llm::provider_label(&s.provider);
+        let edited = pending.and_then(|p| {
+            emit_phase(app, "rewriting", Some(raw.clone()), Some(format!("edit:{label}")), false);
+            p.finish_with(&raw, &llm::edit_message(&sel, &raw))
+        });
+        match edited.map(|t| llm::scrub(&t, &format!("{sel}\n{raw}"))) {
+            Ok(t) if !t.trim().is_empty() => {
+                let prov = s.provider.clone();
+                std::thread::spawn(move || setup::mark_verified(&prov, account_for(&prov)));
+                return type_and_record(app, c, s, raw, t, used, None, seconds, t0);
+            }
+            Ok(_) => warning = Some("The AI returned nothing, so the selection wasn't changed.".to_string()),
+            Err(e) => {
+                if setup::is_auth_error(&e) {
+                    setup::clear_verified(&s.provider);
+                }
+                warning = Some(format!("Couldn't edit the selection: {e}"));
+            }
+        }
+        report("error", serde_json::json!(warning));
+        if s.sounds {
+            audio::blip(audio::Blip::Error);
+        }
+        emit_phase(app, "error", None, warning, false);
+        *c.last_active.lock() = Instant::now();
+        return;
+    }
     let text = match pending {
         Ok(p) if p.is_off() => {
             used = "off".into();
@@ -369,6 +411,12 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         }
     };
 
+    type_and_record(app, c, s, raw, text, used, warning, seconds, t0);
+}
+
+/// Types (or copies) the final text into the app in front and adds it to history.
+#[allow(clippy::too_many_arguments)]
+fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant) {
     let mut copied = false;
     let selftest_no_paste = std::env::var_os("MURMUR_SELFTEST").is_some() && std::env::var_os("MURMUR_SELFTEST_PASTE").is_none();
     if selftest_no_paste {
@@ -520,7 +568,7 @@ fn on_wake(app: &AppHandle, c: &Arc<Core>, rest: String) {
         }
         let raw = llm::apply_voice_commands(&rest);
         let pending = llm::Pending::start(&s);
-        deliver(app, c, &s, raw, pending, 0.0, Instant::now());
+        deliver(app, c, &s, raw, pending, 0.0, Instant::now(), None);
         *c.mode.lock() = Mode::Idle;
     } else {
         // just "Hey Murmur" → start listening hands-free (stops by itself after a pause)

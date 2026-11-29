@@ -31,6 +31,9 @@ pub struct Settings {
     /// Pick the writing style from the app being dictated into (casual in Slack, email format in
     /// Mail...). Off: always `style`.
     pub app_styles: bool,
+    /// Select text, hold the shortcut and say what to change ("make this shorter"): the AI rewrites
+    /// the selection instead of typing the words. Needs an AI provider and Accessibility.
+    pub voice_edit: bool,
     /// Per-context style overrides ("chat" → "polished"; "main" = use `style`). Contexts missing
     /// here use apps::default_style.
     pub context_styles: HashMap<String, String>,
@@ -64,6 +67,7 @@ impl Default for Settings {
             openai_model: "gpt-5-mini".into(),
             voice: "local".into(),
             app_styles: true,
+            voice_edit: true,
             context_styles: HashMap::new(),
             auto_update: true,
             dictionary: vec![],

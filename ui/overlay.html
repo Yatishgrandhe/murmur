@@ -179,8 +179,10 @@ function render(p) {
     case 'rewriting':
       mode = 'think';
       canvas.style.opacity = .35;
-      const isPrompt = (p.detail || '').startsWith('prompt:'), who = isPrompt ? p.detail.slice(7) : (p.detail || 'AI');
-      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${isPrompt ? 'Writing prompt' : 'Polishing'}</span><span class="sub fade-in">with ${esc(who)}</span>`;
+      const d = p.detail || '', kind = d.startsWith('prompt:') ? 'prompt' : d.startsWith('edit:') ? 'edit' : '';
+      const who = kind ? d.slice(kind.length + 1) : (d || 'AI');
+      const what = kind === 'prompt' ? 'Writing prompt' : kind === 'edit' ? 'Editing selection' : 'Polishing';
+      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${what}</span><span class="sub fade-in">with ${esc(who)}</span>`;
       show(fitWidth());
       break;
     case 'done': {

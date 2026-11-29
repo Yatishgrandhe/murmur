@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 
 // ───────── bridge (with a mock so the UI can be previewed in a browser) ─────────
 const mock = (() => {
-  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: true, sounds: true, onboarded: !location.hash.includes('onboard') };
+  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: true, sounds: true, onboarded: !location.hash.includes('onboard') };
   const now = Date.now();
   const history = [
     { ts: now - 6e4, raw: 'um so can you send me the the report by friday no sorry thursday thanks', text: 'Can you send me the report by Thursday? Thanks!', provider: 'claude', seconds: 5.2, ms: 1180 },
@@ -149,7 +149,7 @@ function itemHTML(i) {
   return `<div class="item" data-ts="${i.ts}">
     <p>${esc(i.text)}</p>
     ${changed ? `<p class="raw">${esc(i.raw)}</p>` : ''}
-    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(STYLE_NAME[i.style] || i.style) : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
+    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(HIST_STYLE[i.style] || i.style) : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
     <div class="acts"><button class="btn icon" data-copy title="Copy"><i data-i="copy"></i></button><button class="btn icon" data-del title="Delete"><i data-i="trash"></i></button></div>
   </div>`;
 }
@@ -249,6 +249,8 @@ const STYLE_DESC = {
   custom: 'Describe exactly how you want your text to read.',
 };
 const STYLE_NAME = { clean: 'Clean', polished: 'Polished', casual: 'Casual', email: 'Email', prompt: 'Prompt', custom: 'Custom' };
+// history only (not a style you pick): the dictation was an edit of selected text
+const HIST_STYLE = { ...STYLE_NAME, edit: 'Edit' };
 const CTX_APPS = {
   chat: 'Slack, Discord, Teams, WhatsApp, Messages',
   email: 'Mail, Outlook, Spark, Superhuman',
@@ -259,6 +261,7 @@ const CTX_APPS = {
 function renderAppStyles() {
   const on = st.settings.app_styles !== false;
   $('#appStyles').checked = on;
+  $('#voiceEdit').checked = st.settings.voice_edit !== false;
   const list = $('#ctxList'); list.classList.toggle('off', !on);
   list.innerHTML = (st.contexts || []).map(c => {
     const cur = (st.settings.context_styles || {})[c.id] ?? (c.default || 'main');
@@ -268,6 +271,7 @@ function renderAppStyles() {
   $$('#ctxList select').forEach(sel => sel.onchange = () => save({ context_styles: { ...(st.settings.context_styles || {}), [sel.dataset.ctx]: sel.value } }));
 }
 $('#appStyles').onchange = async e => { if (await save({ app_styles: e.target.checked })) renderAppStyles(); };
+$('#voiceEdit').onchange = e => save({ voice_edit: e.target.checked });
 
 // ───────── updates ─────────
 function renderUpdate() {
