@@ -18,8 +18,9 @@ on:
         type: boolean
         default: false
 
+# read-only by default; only the build job (which uploads to the release) can write
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Publishing a tested draft release creates its tag, and that tag push would rebuild every
@@ -27,15 +28,21 @@ jobs:
   # whose release already exists.
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       skip: ${{ steps.check.outputs.skip }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          # passed as variables, never expanded into the script (a tag name can't inject shell)
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ] && gh release view "${{ github.ref_name }}" -R "${{ github.repository }}" > /dev/null 2>&1; then
-            echo "Release ${{ github.ref_name }} already exists: nothing to build"
+          if [ "$EVENT" = "push" ] && gh release view "$TAG" -R "$REPO" > /dev/null 2>&1; then
+            echo "Release $TAG already exists: nothing to build"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -51,13 +58,17 @@ jobs:
         # macOS: the runner is Apple Silicon; an explicit --target breaks linking whisper.cpp (___isPlatformVersionAtLeast)
         include: ${{ fromJSON(inputs.windows_only && '[{"name":"Windows x64","os":"windows-2022","args":""}]' || '[{"name":"macOS Apple Silicon","os":"macos-latest","args":""},{"name":"Windows x64","os":"windows-2022","args":""}]') }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable  # required when pinned to a commit instead of the @stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
           key: vs2022-portable-cpu
@@ -130,7 +141,7 @@ jobs:
           else
             echo "No signing secrets: ad-hoc signed build"
           fi
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # signs the update packages (.app.tar.gz / setup .exe) that in-app updates install;

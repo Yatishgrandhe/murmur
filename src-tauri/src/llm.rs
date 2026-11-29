@@ -402,6 +402,14 @@ impl Pending {
                 let mut c = cli::command(&bin);
                 c.args(["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--color", "never", "--json"])
                     .args(["-c", "model_reasoning_effort=low"])
+                    // A rewrite needs no tools, and the text it gets can be someone else's (an email
+                    // you selected to edit): with shell or file access, instructions hidden in it
+                    // could read your files into the answer that gets pasted. Like the Claude path
+                    // (--tools ""), turn every agent tool off and skip the user's config, MCP servers
+                    // and command rules. Sign-in still comes from CODEX_HOME.
+                    .args(["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps", "--disable", "plugins"])
+                    .args(["--disable", "browser_use", "--disable", "in_app_browser", "-c", "web_search=\"disabled\""])
+                    .args(["--ignore-user-config", "--ignore-rules"])
                     .arg("-o")
                     .arg(&out);
                 if !s.codex_model.trim().is_empty() {
@@ -777,6 +785,9 @@ mod tests {
     #[ignore]
     fn live_edit() {
         let mut s: Settings = settings::load(&settings::config_dir().join("settings.json"));
+        if let Ok(p) = std::env::var("MURMUR_LIVE_PROVIDER") {
+            s.provider = p;
+        }
         s.style = "edit".into();
         let p = Pending::start(&s).unwrap();
         let sel = "hey team, so basically the launch is gonna slip to next week because QA found a bunch of bugs, sorry about that";
