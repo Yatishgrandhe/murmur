@@ -3,8 +3,11 @@
 //! Free, offline, and nothing leaves the computer.
 //!
 //! Speed: the model is loaded and run once at launch (so the first dictation doesn't pay for
-//! loading or GPU warm-up), silence is trimmed first, and the encoder only looks at as much audio
-//! as was spoken (`audio_ctx`) instead of Whisper's fixed 30-second window.
+//! loading or GPU warm-up) and silence is trimmed first.
+//!
+//! Accuracy (see `Tuning::default`): the full 30 s encoder window and temperature fallback keep
+//! tiny.en from looping ("Okay sounds good. Okay sounds good. …"), output is capped by speech
+//! length, and any repeated phrase that slips through is collapsed.
 
 use crate::vad;
 use parking_lot::Mutex;
@@ -43,8 +46,70 @@ fn threads() -> i32 {
     std::thread::available_parallelism().map(|n| n.get().clamp(2, 8) as i32).unwrap_or(4)
 }
 
-fn params(prompt: &str, audio_ctx: i32) -> FullParams<'_, '_> {
-    let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+/// Decoding settings. `Tuning::default()` is what dictation uses; the eval harness overrides
+/// fields to compare alternatives on the same clips.
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    /// 0 = greedy, otherwise beam search with this width.
+    pub beam: i32,
+    /// Size the encoder window to the clip (faster) instead of Whisper's full 30 s window.
+    pub scaled_ctx: bool,
+    /// Pass the Dictionary to the model as an initial prompt.
+    pub prompt: bool,
+    /// Temperature fallback step (0 = single pass).
+    pub temperature_inc: f32,
+    pub entropy_thold: f32,
+    pub logprob_thold: f32,
+    pub no_speech_thold: f32,
+    /// Minimum clip length after padding, in samples.
+    pub min_len: usize,
+    /// Cap the output at this many tokens per second of speech, plus 12 (0 = no cap). Speech
+    /// is ~3-4 tokens/s, so a decode that loops can't run far past what was said.
+    pub max_tok_per_s: f32,
+    /// Collapse a phrase repeated back to back ("send it. send it. send it.") to one copy.
+    pub dedupe: bool,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        // Measured on a 46-clip set (clean / noisy / mid-sentence pause), tiny.en q5_1:
+        // the old settings (clip-sized encoder window, no temperature fallback) looped on ~1 in 5
+        // clips, repeating the sentence up to the token limit: 1,685 inserted words, 392% WER.
+        // Full window + fallback + token cap + loop collapse: 9 insertions, 23% WER, p90 0.24 s.
+        Tuning { beam: 0, scaled_ctx: false, prompt: true, temperature_inc: 0.2, entropy_thold: 2.4, logprob_thold: -1.0, no_speech_thold: 0.6, min_len: RATE * 6 / 5, max_tok_per_s: 5.0, dedupe: true }
+    }
+}
+
+impl Tuning {
+    /// "beam=5,ctx=full,prompt=off,tinc=0.2,ent=2.4,logp=-1,nosp=0.6,min=1.2" (unknown keys ignored)
+    pub fn parse(spec: &str) -> Tuning {
+        let mut t = Tuning::default();
+        for kv in spec.split(',').filter(|x| !x.is_empty()) {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            match k.trim() {
+                "beam" => t.beam = v.parse().unwrap_or(t.beam),
+                "ctx" => t.scaled_ctx = v != "full",
+                "prompt" => t.prompt = v != "off",
+                "tinc" => t.temperature_inc = v.parse().unwrap_or(t.temperature_inc),
+                "ent" => t.entropy_thold = v.parse().unwrap_or(t.entropy_thold),
+                "logp" => t.logprob_thold = v.parse().unwrap_or(t.logprob_thold),
+                "nosp" => t.no_speech_thold = v.parse().unwrap_or(t.no_speech_thold),
+                "min" => t.min_len = (v.parse::<f32>().unwrap_or(1.2) * RATE as f32) as usize,
+                "maxtok" => t.max_tok_per_s = v.parse().unwrap_or(t.max_tok_per_s),
+                "dedupe" => t.dedupe = v != "off",
+                _ => {}
+            }
+        }
+        t
+    }
+}
+
+fn params<'a>(prompt: &'a str, audio_ctx: i32, t: &Tuning, speech_secs: f32) -> FullParams<'a, 'a> {
+    let mut p = if t.beam > 0 {
+        FullParams::new(SamplingStrategy::BeamSearch { beam_size: t.beam, patience: -1.0 })
+    } else {
+        FullParams::new(SamplingStrategy::Greedy { best_of: 1 })
+    };
     p.set_language(Some("en"));
     p.set_n_threads(threads());
     p.set_print_progress(false);
@@ -56,9 +121,14 @@ fn params(prompt: &str, audio_ctx: i32) -> FullParams<'_, '_> {
     p.set_no_context(true);
     p.set_suppress_blank(true);
     p.set_suppress_nst(true);
-    // no temperature fallback: one greedy pass keeps the time predictable
-    p.set_temperature_inc(0.0);
-    p.set_audio_ctx(audio_ctx);
+    p.set_temperature_inc(t.temperature_inc);
+    p.set_entropy_thold(t.entropy_thold);
+    p.set_logprob_thold(t.logprob_thold);
+    p.set_no_speech_thold(t.no_speech_thold);
+    p.set_audio_ctx(if t.scaled_ctx { audio_ctx } else { 0 });
+    if t.max_tok_per_s > 0.0 {
+        p.set_max_tokens((speech_secs * t.max_tok_per_s).ceil() as i32 + 12);
+    }
     if !prompt.is_empty() {
         p.set_initial_prompt(prompt);
     }
@@ -82,7 +152,7 @@ fn load() -> Result<(), String> {
         m
     })?;
     if let Ok(mut st) = ctx.create_state() {
-        let _ = st.full(params("", 512), &vec![0.0f32; RATE]);
+        let _ = st.full(params("", 512, &Tuning::default(), 1.0), &vec![0.0f32; RATE]);
     }
     crate::report("local_stt_loaded", serde_json::json!({"ms": t.elapsed().as_millis() as u64}));
     *g = Some(ctx);
@@ -110,6 +180,39 @@ pub fn detail() -> String {
     "Whisper tiny.en on this computer".into()
 }
 
+/// Collapses a run of the same phrase (2+ words, repeated back to back) into one copy: the
+/// signature of a decode stuck in a loop. Single repeated words ("very very") are left alone.
+pub fn collapse_repeats(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let key = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let keys: Vec<String> = words.iter().map(|w| key(w)).collect();
+    let mut out: Vec<&str> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        // longest phrase starting at i that repeats immediately after itself
+        let mut skipped = false;
+        let max_n = (words.len() - i) / 2;
+        for n in (2..=max_n).rev() {
+            if keys[i..i + n] == keys[i + n..i + 2 * n] {
+                // keep one copy, skip every following repeat
+                let mut j = i + n;
+                while j + n <= words.len() && keys[i..i + n] == keys[j..j + n] {
+                    j += n;
+                }
+                out.extend_from_slice(&words[i..i + n]);
+                i = j;
+                skipped = true;
+                break;
+            }
+        }
+        if !skipped {
+            out.push(words[i]);
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
 /// Spelling hints from the Dictionary, in the style Whisper continues from.
 fn initial_prompt(vocab: &[String]) -> String {
     let words: Vec<&str> = vocab.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).take(40).collect();
@@ -129,12 +232,16 @@ fn audio_ctx(samples: usize) -> i32 {
 
 /// Transcribes a finished 16 kHz recording on this computer. Returns "" when nothing was said.
 pub fn transcribe(audio: &[f32], vocab: &[String]) -> Result<String, String> {
+    transcribe_with(audio, vocab, &Tuning::default())
+}
+
+pub fn transcribe_with(audio: &[f32], vocab: &[String], tune: &Tuning) -> Result<String, String> {
     let Some(t) = vad::trim_silence(audio) else { return Ok(String::new()) };
     load()?;
     let mut buf = t.audio;
     // Whisper is unreliable on very short clips: pad to at least 1.2 s
-    if buf.len() < RATE * 6 / 5 {
-        buf.resize(RATE * 6 / 5, 0.0);
+    if buf.len() < tune.min_len {
+        buf.resize(tune.min_len, 0.0);
     }
     // quiet microphones: bring the peak up to a normal level (at most 20x)
     let peak = buf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -142,11 +249,11 @@ pub fn transcribe(audio: &[f32], vocab: &[String]) -> Result<String, String> {
         let gain = (0.7 / peak).min(20.0);
         buf.iter_mut().for_each(|v| *v *= gain);
     }
-    let prompt = initial_prompt(vocab);
+    let prompt = if tune.prompt { initial_prompt(vocab) } else { String::new() };
     let g = CTX.lock();
     let ctx = g.as_ref().ok_or("The speech model didn't load")?;
     let mut state = ctx.create_state().map_err(|e| e.to_string())?;
-    state.full(params(&prompt, audio_ctx(buf.len())), &buf).map_err(|e| format!("Transcription failed: {e}"))?;
+    state.full(params(&prompt, audio_ctx(buf.len()), tune, buf.len() as f32 / RATE as f32), &buf).map_err(|e| format!("Transcription failed: {e}"))?;
     let mut text = String::new();
     for i in 0..state.full_n_segments() {
         if let Some(seg) = state.get_segment(i) {
@@ -155,7 +262,7 @@ pub fn transcribe(audio: &[f32], vocab: &[String]) -> Result<String, String> {
             }
         }
     }
-    let text = text.trim().to_string();
+    let text = if tune.dedupe { collapse_repeats(text.trim()) } else { text.trim().to_string() };
     if vad::is_phantom(&text, t.voiced_ms) || (!prompt.is_empty() && text == prompt) || text.starts_with('[') || text.starts_with('(') {
         return Ok(String::new());
     }
@@ -174,9 +281,42 @@ mod tests {
     }
 
     #[test]
+    fn collapses_loops() {
+        assert_eq!(collapse_repeats("Okay sounds good. Okay sounds good. Okay sounds good."), "Okay sounds good.");
+        assert_eq!(collapse_repeats("Add milk to the list Coffee to the list Coffee to the list"), "Add milk to the list Coffee to the list");
+        assert_eq!(collapse_repeats("it was very very good"), "it was very very good");
+        assert_eq!(collapse_repeats("Ship it on Wednesday."), "Ship it on Wednesday.");
+    }
+
+    #[test]
     fn prompt_from_dictionary() {
         assert_eq!(initial_prompt(&[]), "");
         assert_eq!(initial_prompt(&["Murmur".into(), " ".into(), "Tauri".into()]), "Glossary: Murmur, Tauri.");
+    }
+}
+
+/// Accuracy eval: `MURMUR_EVAL=set.json MURMUR_TUNE="beam=5" MURMUR_VOCAB="A,B" cargo test --release
+/// --lib eval -- --ignored --nocapture` prints one JSON line per clip: {wav, hyp, ms}.
+#[cfg(test)]
+mod eval {
+    #[test]
+    #[ignore]
+    fn eval() {
+        let Ok(set) = std::env::var("MURMUR_EVAL") else { return };
+        let tune = super::Tuning::parse(&std::env::var("MURMUR_TUNE").unwrap_or_default());
+        let vocab: Vec<String> = std::env::var("MURMUR_VOCAB").unwrap_or_default().split(',').filter(|w| !w.is_empty()).map(String::from).collect();
+        super::init(None);
+        super::load().unwrap();
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(set).unwrap()).unwrap();
+        for it in items {
+            let wav = it["wav"].as_str().unwrap();
+            let mut r = hound::WavReader::open(wav).unwrap();
+            let x: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+            let t = std::time::Instant::now();
+            let hyp = super::transcribe_with(&x, &vocab, &tune).unwrap_or_else(|e| format!("ERROR {e}"));
+            println!("EVAL {}", serde_json::json!({"wav": wav, "hyp": hyp, "ms": t.elapsed().as_millis() as u64}));
+        }
+        super::shutdown();
     }
 }
 
