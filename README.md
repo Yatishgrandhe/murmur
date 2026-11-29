@@ -86,7 +86,7 @@ front (its bundle id on macOS, its exe name on Windows) and uses that context's 
 | AI assistants | ChatGPT, Claude, Codex, Perplexity | Prompt |
 | Notes & docs | Notes, Notion, Obsidian, Word, Pages, Bear | your main style |
 
-Any other app uses your main style, and Prompt Mode (menu bar) always wins. History shows which app and style each
+Any other app uses your main style. With Prompt Mode on (menu bar), apps listed here still get their own style (a Slack message stays a message) and every other app gets a prompt. History shows which app and style each
 dictation used.
 
 ### Updates

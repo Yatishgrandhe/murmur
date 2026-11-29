@@ -110,9 +110,10 @@ pub fn context_of(app: &Frontmost) -> Option<&'static str> {
 }
 
 /// The style for a dictation into `app`: the per-context choice when app-aware styles are on,
-/// otherwise (or for unknown apps) the main style. Prompt Mode always wins: it's an explicit choice.
+/// otherwise (or for apps Murmur doesn't know) the main style. The per-context choice applies even
+/// when the main style is Prompt: Prompt Mode would otherwise turn a Slack message into a prompt.
 pub fn style_for(s: &crate::settings::Settings, app: &Frontmost) -> String {
-    if !s.app_styles || s.style == "prompt" {
+    if !s.app_styles {
         return s.style.clone();
     }
     let Some(ctx) = context_of(app) else { return s.style.clone() };
@@ -227,12 +228,21 @@ mod tests {
         assert_eq!(style_for(&s, &app("com.tinyspeck.slackmacgap")), "polished");
         s.context_styles.insert("chat".into(), "main".into());
         assert_eq!(style_for(&s, &app("com.tinyspeck.slackmacgap")), "clean");
-        // off, or Prompt Mode on: always the main style
+        // off: always the main style
         s.app_styles = false;
         assert_eq!(style_for(&s, &app("com.apple.mail")), "clean");
+        // Prompt Mode as the main style: known apps still get their own style (the bug: chat apps
+        // got prompts), other apps and AI assistants get Prompt
         s.app_styles = true;
         s.style = "prompt".into();
-        assert_eq!(style_for(&s, &app("com.apple.mail")), "prompt");
+        s.context_styles.clear();
+        assert_eq!(style_for(&s, &app("com.tinyspeck.slackmacgap")), "casual");
+        assert_eq!(style_for(&s, &app("net.whatsapp.WhatsApp")), "casual");
+        assert_eq!(style_for(&s, &app("com.anthropic.claudefordesktop")), "prompt");
+        assert_eq!(style_for(&s, &app("com.apple.Safari")), "prompt");
+        // "main style" for a context follows Prompt Mode
+        s.context_styles.insert("docs".into(), "main".into());
+        assert_eq!(style_for(&s, &app("com.apple.Notes")), "prompt");
     }
 }
 
