@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 
 // ───────── bridge (with a mock so the UI can be previewed in a browser) ─────────
 const mock = (() => {
-  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: true, sounds: true, onboarded: !location.hash.includes('onboard') };
+  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 1000, prompt_questions: true, onboarded: !location.hash.includes('onboard') };
   const now = Date.now();
   const history = [
     { ts: now - 6e4, raw: 'um so can you send me the the report by friday no sorry thursday thanks', text: 'Can you send me the report by Thursday? Thanks!', provider: 'claude', seconds: 5.2, ms: 1180 },
@@ -68,7 +68,8 @@ function toast(msg) {
 async function save(patch) {
   const prev = st.settings;
   st.settings = { ...st.settings, ...patch };
-  try { await invoke('save_settings', { new: st.settings }); return true; }
+  // the backend sends back the cleaned settings (trimmed, defaults for blanks) that are now in use
+  try { const saved = await invoke('save_settings', { new: st.settings }); if (saved && typeof saved === 'object') st.settings = saved; return true; }
   catch (e) { st.settings = prev; toast(String(e)); return false; }
 }
 function keyLabel(k) {
@@ -282,13 +283,14 @@ function renderUpdate() {
   card.classList.toggle('hidden', !show);
   if (!show) return;
   $('#updTitle').textContent = u.state === 'ready' ? `Murmur ${u.version} is ready` : `Downloading Murmur ${u.version}…`;
+  const auto = st.settings.auto_update !== false;
   $('#updText').textContent = u.state === 'ready'
-    ? 'It installs by itself the next time you’re not using Murmur, or restart now. Your permissions and settings stay.'
-    : `${u.progress ?? 0}% · it installs by itself when you’re not using Murmur.`;
+    ? (auto ? 'It installs by itself the next time you’re not using Murmur, or restart now.' : 'Automatic updates are off, so it installs when you press Restart.') + ' Your permissions and settings stay.'
+    : `${u.progress ?? 0}%` + (auto ? ' · it installs by itself when you’re not using Murmur.' : '');
   $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
 }
 $('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };
-$('#autoUpdate').onchange = e => save({ auto_update: e.target.checked });
+$('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.checked })) renderUpdate(); };
 $('#checkUpd').onclick = async e => {
   e.preventDefault(); toast('Checking for updates…');
   st.update = await invoke('check_update'); renderUpdate();
@@ -305,7 +307,9 @@ function renderStyle() {
   $('#customPrompt').value = st.settings.custom_prompt;
 }
 $$('#styles button').forEach(b => b.onclick = async () => { await save({ style: b.dataset.v }); renderStyle(); });
-$('#customPrompt').onchange = e => save({ custom_prompt: e.target.value });
+// saved while typing too: a dictation started with the cursor still in the box must use it
+$('#customPrompt').oninput = e => { clearTimeout(save.cp); save.cp = setTimeout(() => save({ custom_prompt: e.target.value }), 400); };
+$('#customPrompt').onchange = e => { clearTimeout(save.cp); save({ custom_prompt: e.target.value }); };
 $('#testBtn').onclick = async () => {
   const btn = $('#testBtn'), out = $('#testOut');
   btn.disabled = true; btn.innerHTML = '<i data-i="spark"></i>Rewriting…'; paintIcons(btn);
@@ -342,14 +346,21 @@ window.addEventListener('keydown', async e => {
   if (!mods.length && !/^F\d+$/.test(k)) { showShortcutErr('Add a modifier like ' + (isMac() ? '⌥, ⌘, ⌃ or ⇧' : 'Ctrl, Alt or Shift') + '.'); return; }
   const accel = [...mods, k].join('+');
   recording = false; $('#recorder').classList.remove('rec'); $('#recHint').textContent = 'Click to change';
-  if (await save({ shortcut: accel })) { paintShortcut(); toast('Shortcut updated'); }
+  // re-register even when the same keys were pressed again (recording unregistered them)
+  if (await save({ shortcut: accel })) { paintShortcut(); toast('Shortcut updated'); await invoke('pause_shortcut', { paused: false }).catch(e => showShortcutErr(e)); }
   else { paintShortcut(); await invoke('pause_shortcut', { paused: false }).catch(() => {}); }
 });
 $('#resetShortcut').onclick = async () => { if (await save({ shortcut: st.defaultShortcut })) { paintShortcut(); toast('Shortcut reset'); } };
 $('#sounds').onchange = e => save({ sounds: e.target.checked });
 $('#restore').onchange = e => save({ restore_clipboard: e.target.checked });
 $('#wakeWord').onchange = async e => { if (await save({ wake_word: e.target.checked })) { $('#wakeRow').classList.toggle('hidden', !e.target.checked); toast(e.target.checked ? `Say "${st.settings.wake_phrase}" to start` : 'Wake word off'); } };
-$('#wakePhrase').onchange = e => { const v = e.target.value.trim(); if (v.split(/\s+/).length > 4) return toast('Keep it to 1–4 words'); save({ wake_phrase: v || 'Hey Murmur' }); };
+$('#promptQuestions').onchange = e => save({ prompt_questions: e.target.checked });
+$('#endPause').onchange = e => save({ end_pause_ms: +e.target.value });
+$('#wakePhrase').onchange = async e => {
+  const v = e.target.value.trim();
+  if (v.split(/\s+/).length > 4) { e.target.value = st.settings.wake_phrase; return toast('Keep it to 1–4 words'); }
+  await save({ wake_phrase: v || 'Hey Murmur' }); e.target.value = st.settings.wake_phrase;
+};
 $('#autostart').onchange = async e => { try { await invoke('set_launch_at_login', { enabled: e.target.checked }); } catch (x) { toast(String(x)); e.target.checked = !e.target.checked; } };
 $('#permBtn').onclick = () => invoke('open_privacy', { which: 'accessibility' });
 function renderPerm() { $('#permCard').classList.toggle('hidden', !isMac() || !ps || ps.accessibility); }
@@ -462,7 +473,8 @@ let heroEnergy = 0.25;
 listen('phase', p => {
   renderStatus(p.phase);
   heroEnergy = p.phase === 'listening' ? 1 : (p.phase === 'transcribing' || p.phase === 'rewriting') ? .55 : .25;
-  if (p.phase === 'done' && obIndex(obStep) === 4) { obDone = true; renderOb(); }
+  // setup's last step ("Give it a try") turns into "Beautiful." once a dictation lands
+  if (p.phase === 'done' && obOnTryStep()) { obDone = true; renderOb(); }
   if (p.phase === 'done' || p.phase === 'error' || p.phase === 'idle') setTimeout(() => renderStatus(), 1200);
 });
 listen('history-changed', async () => { const s = await invoke('get_state'); st.history = s.history; renderHome(); renderHistory(); });
@@ -529,6 +541,7 @@ async function openSetup() {
   const plan = obNeeded({ welcome: false, tryIt: false });
   if (plan.length) openOnboarding(plan); else go('voice');
 }
+function obOnTryStep() { return !$('#onboard').classList.contains('hidden') && (obPlan[obStep] || 'try') === 'try'; }
 function renderObIfAI() { if (!$('#onboard').classList.contains('hidden') && obPlan[obStep] === 'ai') renderOb(); }
 function watchPerms(on) {
   clearInterval(permPoll);
@@ -648,7 +661,7 @@ async function checkInstallers() {
 function renderAll() {
   paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderAppStyles(); renderUpdate(); renderSpeech(); renderChips(); renderHistory(); renderStatus(); renderPerm();
   $('#sounds').checked = st.settings.sounds; $('#restore').checked = st.settings.restore_clipboard; $('#autostart').checked = st.launchAtLogin;
-  $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word);
+  $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word); $('#endPause').value = String(st.settings.end_pause_ms || 1000); $('#promptQuestions').checked = st.settings.prompt_questions !== false;
 }
 const bootStart = performance.now();
 function dismissSplash() {

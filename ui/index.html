@@ -89,6 +89,9 @@
           <div class="ctx-list" id="ctxList"></div>
         </div>
         <div class="card">
+          <label class="tog" style="padding:0"><div><b>Prompts may ask clarifying questions</b><span>Prompt Mode ends each prompt by letting the assistant ask up to 3 questions when something essential is missing. Turn this off to have it proceed on stated assumptions instead. Saying "no questions" while you dictate does the same for that one prompt.</span></div><input type="checkbox" id="promptQuestions"><i></i></label>
+        </div>
+        <div class="card">
           <label class="tog" style="padding:0"><div><b>Edit selected text by voice</b><span>Select some text, hold your shortcut and say what to change: "make this shorter", "fix the grammar", "translate to Spanish". The AI rewrites the selection in place. Murmur reads the selected text only at that moment, and only to send it to your AI. Needs an AI provider and Accessibility.</span></div><input type="checkbox" id="voiceEdit"><i></i></label>
         </div>
         <div class="card">
@@ -118,6 +121,8 @@
         <div class="card toggles">
           <label class="tog"><div><b>Wake word</b><span>Say the phrase to start dictating, no keys needed. Say it alone and then talk, or all at once: "Hey Murmur, tell John I'm running late." Listening happens on this computer, but the mic stays on (<span data-win="Windows shows the microphone icon in the taskbar">macOS shows the orange dot</span>).</span></div><input type="checkbox" id="wakeWord"><i></i></label>
           <div class="keyrow" id="wakeRow" style="margin:0 0 14px"><input class="field" id="wakePhrase" placeholder="Hey Murmur" maxlength="40"></div>
+          <label class="tog"><div><b>Stop after a pause of</b><span>Hands-free takes end by themselves this long after you stop talking. Chat apps and the wake word use 0.7 s at most, since the conversation is live. The stop button on the pill ends a take right away.</span></div>
+            <select class="field" id="endPause" style="width:auto"><option value="600">0.6 s</option><option value="800">0.8 s</option><option value="1000">1 s</option><option value="1500">1.5 s</option><option value="2200">2.2 s</option><option value="3000">3 s</option></select></label>
         </div>
         <div class="card perm hidden" id="permCard">
           <div><b>Accessibility access</b><span id="permText">Needed so Murmur can paste into other apps.</span></div>

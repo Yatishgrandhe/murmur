@@ -20,19 +20,79 @@ pub struct Trimmed {
     pub voiced_ms: usize,
 }
 
-/// Energy VAD: a frame is speech when its RMS is well above the noise floor (the quietest 10% of
-/// frames) and above an absolute minimum. Keeps 300 ms around speech; returns None when there is
-/// less than ~150 ms of speech in total.
-pub fn trim_silence(x: &[f32]) -> Option<Trimmed> {
-    let frames: Vec<f32> = x.chunks(FRAME).map(rms).collect();
+/// Second-order IIR section (RBJ cookbook), used to band-limit the signal the VAD looks at.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b: [f32; 3],
+    a: [f32; 2],
+    z: [f32; 2],
+}
+
+impl Biquad {
+    fn new(high_pass: bool, freq: f32) -> Self {
+        let w = std::f32::consts::TAU * freq / RATE as f32;
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        let a0 = 1.0 + alpha;
+        let b = if high_pass { [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0] } else { [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0] };
+        Biquad { b: [b[0] / a0, b[1] / a0, b[2] / a0], a: [-2.0 * cos / a0, (1.0 - alpha) / a0], z: [0.0; 2] }
+    }
+    fn run(&mut self, x: f32) -> f32 {
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
+/// The speech band (200 Hz – 4 kHz): fans, air conditioning, traffic rumble, mains hum and hiss
+/// mostly fall outside it, so they no longer look like speech (or hide it).
+pub fn speech_band(x: &[f32]) -> Vec<f32> {
+    let (mut hp, mut hp2, mut lp) = (Biquad::new(true, 200.0), Biquad::new(true, 200.0), Biquad::new(false, 4000.0));
+    x.iter().map(|&v| lp.run(hp2.run(hp.run(v)))).collect()
+}
+
+fn db(v: f32) -> f32 {
+    20.0 * v.max(1e-6).log10()
+}
+
+/// Per-20 ms-frame speech decision. Looks at speech-band energy only, and sets the threshold
+/// from the clip's own contrast: the noise floor is the quietest 10% of frames, the speech level
+/// the loudest 5%. In a quiet room that asks for ~9.5 dB above the floor (as before); in a noisy
+/// one, where speech stands out by less, the margin shrinks with it (down to 3 dB), so speech at
+/// 0–5 dB SNR is still found. Gaps under 100 ms between speech frames are bridged.
+fn voiced_frames(x: &[f32]) -> Vec<bool> {
+    let band = speech_band(x);
+    let frames: Vec<f32> = band.chunks(FRAME).map(|f| db(rms(f))).collect();
     if frames.is_empty() {
-        return None;
+        return vec![];
     }
     let mut sorted = frames.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let floor = sorted[sorted.len() / 10].max(1e-4);
-    let thresh = (floor * 3.0).max(0.004);
-    let voiced: Vec<bool> = frames.iter().map(|&e| e > thresh).collect();
+    let floor = sorted[sorted.len() / 10].max(db(1e-4));
+    let peak = sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)];
+    let margin = (0.4 * (peak - floor)).clamp(3.0, 9.5);
+    let thresh = (floor + margin).max(db(0.003));
+    let mut voiced: Vec<bool> = frames.iter().map(|&e| e > thresh).collect();
+    // bridge short gaps (stops and plosives inside a word)
+    let mut last: Option<usize> = None;
+    for i in 0..voiced.len() {
+        if voiced[i] {
+            if let Some(l) = last {
+                if i - l > 1 && i - l <= 5 {
+                    voiced[l + 1..i].iter_mut().for_each(|v| *v = true);
+                }
+            }
+            last = Some(i);
+        }
+    }
+    voiced
+}
+
+/// Energy VAD (see `voiced_frames`). Keeps 300 ms around speech; returns None when there is less
+/// than ~150 ms of speech in total.
+pub fn trim_silence(x: &[f32]) -> Option<Trimmed> {
+    let voiced = voiced_frames(x);
     let n_voiced = voiced.iter().filter(|&&v| v).count();
     if n_voiced < 8 {
         return None;
@@ -123,6 +183,48 @@ mod tests {
         assert!(t.audio.len() <= RATE * 17 / 10 && t.audio.len() >= RATE * 15 / 10, "{}", t.audio.len());
     }
 
+    fn noise(n: usize, amp: f32, seed: u32) -> Vec<f32> {
+        // xorshift white noise
+        let mut x = seed.max(1);
+        (0..n).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp }).collect()
+    }
+
+    fn voice(ms: usize, amp: f32) -> Vec<f32> {
+        // 150 Hz voice with harmonics, syllable-rate modulated
+        (0..RATE * ms / 1000).map(|i| {
+            let t = i as f32 / RATE as f32;
+            let env = 0.6 + 0.4 * (t * 4.0 * std::f32::consts::TAU).sin();
+            env * amp * (1..8).map(|h| (t * 150.0 * h as f32 * std::f32::consts::TAU).sin() / h as f32).sum::<f32>()
+        }).collect()
+    }
+
+    #[test]
+    fn finds_speech_in_white_noise_at_low_snr() {
+        // ~3 dB SNR: the old fixed 3x-floor threshold called this silence
+        let n = noise(RATE * 3, 0.1, 9);
+        let mut x = n.clone();
+        let v = voice(1000, 0.1);
+        x[RATE..RATE * 2].iter_mut().zip(&v).for_each(|(a, b)| *a += b);
+        let t = trim_silence(&x).expect("speech in noise was dropped");
+        assert!(t.voiced_ms >= 300 && t.voiced_ms <= 1400, "{}", t.voiced_ms);
+    }
+
+    #[test]
+    fn rumble_is_not_speech() {
+        // loud 50 Hz hum + a little hiss, no speech: nothing to transcribe
+        let x: Vec<f32> = (0..RATE * 3).map(|i| 0.3 * (i as f32 / RATE as f32 * 50.0 * std::f32::consts::TAU).sin()).zip(noise(RATE * 3, 0.002, 3)).map(|(a, b)| a + b).collect();
+        assert!(trim_silence(&x).is_none());
+        // the same hum under speech doesn't hide it either
+        let mut y = x.clone();
+        y[RATE..RATE * 2].iter_mut().zip(voice(1000, 0.08)).for_each(|(a, b)| *a += b);
+        assert!(trim_silence(&y).is_some());
+    }
+
+    #[test]
+    fn steady_noise_alone_is_nothing() {
+        assert!(trim_silence(&noise(RATE * 3, 0.05, 5)).is_none());
+    }
+
     #[test]
     fn wav_header() {
         let b = wav_bytes(&[0.0, 0.5, -0.5]);
@@ -140,4 +242,33 @@ mod tests {
         assert!(is_phantom("  ", 4000));
     }
 
+}
+
+/// Noisy-room evaluation through the app's real gate (has_speech → trim → Whisper):
+/// `MURMUR_VAD_EVAL=set.json cargo test --release --lib vad_eval -- --ignored --nocapture`
+/// where set.json is `[{"wav": "...", "text": "..."}]` ("" text = noise only, nothing should be typed).
+#[cfg(test)]
+mod eval {
+    #[test]
+    #[ignore]
+    fn vad_eval() {
+        let Ok(set) = std::env::var("MURMUR_VAD_EVAL") else { return };
+        crate::local_stt::init(None);
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(set).unwrap()).unwrap();
+        for it in items {
+            let wav = it["wav"].as_str().unwrap();
+            let mut r = hound::WavReader::open(wav).unwrap();
+            let x: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+            let t = std::time::Instant::now();
+            let gate = crate::audio::has_speech(&x);
+            let trim_t = std::time::Instant::now();
+            let trimmed = super::trim_silence(&x);
+            let trim_us = trim_t.elapsed().as_micros() as u64;
+            let hyp = if gate { crate::local_stt::transcribe(&x, &[]).unwrap_or_default() } else { String::new() };
+            let voiced = trimmed.as_ref().map(|t| t.voiced_ms).unwrap_or(0);
+            let hyp = if super::is_phantom(&hyp, voiced) { String::new() } else { hyp };
+            println!("EVAL {}", serde_json::json!({"wav": wav, "hyp": hyp, "gate": gate, "kept_s": trimmed.map(|t| t.audio.len() as f32 / 16000.0), "trim_us": trim_us, "ms": t.elapsed().as_millis() as u64}));
+        }
+        crate::local_stt::shutdown();
+    }
 }

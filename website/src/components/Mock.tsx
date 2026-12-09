@@ -34,7 +34,10 @@ export function MacWindow({ title, children, className = '', dark = false, style
 
 /* ---------- the floating listening pill ---------- */
 export type PillState = 'listen' | 'polish' | 'done';
-export function Pill({ state, text, level = 0.9, who = 'Claude' }: { state: PillState; text: string; level?: number; who?: string }) {
+/** The square stop control the real pill shows while listening, transcribing or polishing. A picture here. */
+export const StopGlyph = ({ className = '' }: { className?: string }) => <span className={`pill-stop ${className}`} aria-hidden><span /></span>;
+
+export function Pill({ state, text, level = 0.9, who = 'Claude', stop = true }: { state: PillState; text: string; level?: number; who?: string; stop?: boolean }) {
   return (
     <div className={`pill pill--${state}`} aria-hidden>
       {state === 'listen' && (
@@ -42,6 +45,7 @@ export function Pill({ state, text, level = 0.9, who = 'Claude' }: { state: Pill
           <span className="pill-rec" />
           <Waveform level={level} bars={18} color="#ffffff" className="pill-wave" />
           <span className="pill-text pill-text--raw">{text}</span>
+          {stop && <StopGlyph />}
         </>
       )}
       {state === 'polish' && (
@@ -49,6 +53,7 @@ export function Pill({ state, text, level = 0.9, who = 'Claude' }: { state: Pill
           <span className="pill-spark"><IconSparkle size={16} /></span>
           <span className="pill-text shimmer">Polishing</span>
           <span className="pill-sub">with {who}</span>
+          {stop && <StopGlyph />}
         </>
       )}
       {state === 'done' && (
@@ -100,13 +105,14 @@ function DefaultPage({ id, os }: { id: AppPage; os: OS }) {
           <div className="mapp-card mapp-rows">
             <div><dt>Talk</dt><dd><Keys keys={SHORTCUT[os]} /></dd></div>
             <div><dt>Cancel</dt><dd><Keys keys={['Esc']} /></dd></div>
+            <div><dt>Stop after a pause of</dt><dd>1 s</dd></div>
           </div>
         </>
       );
     case 'voice':
       return (
         <>
-          <header className="mapp-head"><h3>Voice</h3><p>Murmur uses the speech recognition built into your computer. Nothing to download.</p></header>
+          <header className="mapp-head"><h3>Voice</h3><p>A small speech model that came with Murmur turns your voice into words on this computer. Nothing to download.</p></header>
           <div className="mapp-card mapp-rows">
             <div><dt>Wake word</dt><dd>“Hey Murmur”, off until you turn it on</dd></div>
           </div>
@@ -155,7 +161,7 @@ export function MurmurApp({ page, children, dark = false, className = '', compac
       )}
       <aside className="mapp-side">
         {chrome === 'mac' && <WindowControls os="mac" />}
-        {chrome === 'mac' && <div className="mapp-brand"><MurmurIcon size={22} /><b>Murmur</b><span>v0.4</span></div>}
+        {chrome === 'mac' && <div className="mapp-brand"><MurmurIcon size={22} /><b>Murmur</b><span>v0.7</span></div>}
         <nav aria-label="Murmur settings, example">
           {NAV.map((n) => (
             <button key={n.id} type="button" className={n.id === cur ? 'on' : ''} aria-current={n.id === cur ? 'page' : undefined} onClick={() => { setCur(n.id); setMoved(true); }}>

@@ -50,7 +50,16 @@ pub struct Settings {
     /// Hands-free start by voice ("Hey Murmur"). Keeps the mic open while on.
     pub wake_word: bool,
     pub wake_phrase: String,
+    /// Hands-free: how long a pause after speech ends the take (ms). Live chats (and takes started
+    /// by the wake word) use at most `LIVE_PAUSE_MS`. The stop button ends a take at once.
+    pub end_pause_ms: u32,
+    /// Prompt Mode: end prompts by inviting the assistant to ask up to 3 clarifying questions.
+    /// Off (or the speaker saying "no questions"): prompts tell it to proceed on stated assumptions.
+    pub prompt_questions: bool,
 }
+
+/// Pause that ends a hands-free take in a live conversation (chat apps, wake word).
+pub const LIVE_PAUSE_MS: u32 = 700;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -77,7 +86,60 @@ impl Default for Settings {
             last_version: String::new(),
             wake_word: false,
             wake_phrase: "Hey Murmur".into(),
+            end_pause_ms: 1000,
+            prompt_questions: true,
         }
+    }
+}
+
+/// Accepted values (anything else is replaced by the default on save).
+pub const PROVIDERS: [&str; 5] = ["claude", "codex", "anthropic", "openai", "off"];
+pub const STYLES: [&str; 6] = ["clean", "polished", "casual", "email", "prompt", "custom"];
+pub const VOICES: [&str; 3] = ["local", "chatgpt", "system"];
+/// Longest wake phrase, in words (the settings page says 1–4).
+pub const WAKE_MAX_WORDS: usize = 4;
+/// Range for the hands-free end-of-speech pause.
+pub const END_PAUSE_RANGE: (u32, u32) = (300, 5_000);
+
+/// The wake phrase as the wake check uses it: whitespace collapsed, at most `WAKE_MAX_WORDS`
+/// words, and the default when nothing usable is left.
+pub fn normalize_wake_phrase(p: &str) -> String {
+    let words: Vec<&str> = p.split_whitespace().take(WAKE_MAX_WORDS).collect();
+    if words.iter().all(|w| !w.chars().any(char::is_alphanumeric)) {
+        return Settings::default().wake_phrase;
+    }
+    words.join(" ")
+}
+
+impl Settings {
+    /// Cleans settings before they are saved and used: unknown choices fall back to the default,
+    /// text fields are trimmed, empty model names use the default model, the Dictionary loses
+    /// blanks and duplicates, and the wake phrase and pause are kept in range.
+    pub fn normalized(mut self) -> Self {
+        let d = Settings::default();
+        let pick = |v: &mut String, ok: &[&str], dflt: &str| {
+            let t = v.trim().to_string();
+            *v = if ok.contains(&t.as_str()) { t } else { dflt.to_string() };
+        };
+        let or_default = |v: &mut String, dflt: &str| {
+            let t = v.trim();
+            *v = if t.is_empty() { dflt.to_string() } else { t.to_string() };
+        };
+        or_default(&mut self.shortcut, &d.shortcut);
+        pick(&mut self.provider, &PROVIDERS, &d.provider);
+        pick(&mut self.style, &STYLES, &d.style);
+        pick(&mut self.voice, &VOICES, &d.voice);
+        or_default(&mut self.language, "auto");
+        or_default(&mut self.claude_model, &d.claude_model);
+        self.codex_model = self.codex_model.trim().to_string();
+        or_default(&mut self.anthropic_model, &d.anthropic_model);
+        or_default(&mut self.openai_model, &d.openai_model);
+        let mut seen = std::collections::HashSet::new();
+        self.dictionary = self.dictionary.iter().map(|w| w.trim().to_string()).filter(|w| !w.is_empty() && seen.insert(w.clone())).collect();
+        self.context_styles.retain(|_, v| v == "main" || STYLES.contains(&v.as_str()));
+        self.wake_phrase = normalize_wake_phrase(&self.wake_phrase);
+        self.end_pause_ms = self.end_pause_ms.clamp(END_PAUSE_RANGE.0, END_PAUSE_RANGE.1);
+        self
     }
 }
 
@@ -168,5 +230,58 @@ pub fn set_secret(name: &str, value: &str) -> Result<(), String> {
         Ok(())
     } else {
         e.set_password(value).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_survive_normalizing() {
+        let d = Settings::default();
+        let n = d.clone().normalized();
+        assert_eq!(serde_json::to_value(&d).unwrap(), serde_json::to_value(&n).unwrap());
+        // the paste setting starts off: the dictation stays on the clipboard
+        assert!(!d.restore_clipboard);
+    }
+
+    #[test]
+    fn normalizes_on_save() {
+        let s = Settings {
+            shortcut: "  ".into(),
+            provider: "gemini".into(),
+            style: " polished ".into(),
+            voice: "whisper".into(),
+            language: "".into(),
+            claude_model: " ".into(),
+            codex_model: " gpt-5 ".into(),
+            anthropic_model: "".into(),
+            openai_model: "  gpt-5 ".into(),
+            dictionary: vec![" Murmur ".into(), "".into(), "Murmur".into(), "Kubernetes".into()],
+            context_styles: [("chat".to_string(), "main".to_string()), ("email".to_string(), "bogus".to_string()), ("ai".to_string(), "prompt".to_string())].into(),
+            wake_phrase: "  hey   there   computer  please  now ".into(),
+            end_pause_ms: 50,
+            ..Default::default()
+        }
+        .normalized();
+        let d = Settings::default();
+        assert_eq!(s.shortcut, d.shortcut);
+        assert_eq!(s.provider, "claude");
+        assert_eq!(s.style, "polished");
+        assert_eq!(s.voice, "local");
+        assert_eq!(s.language, "auto");
+        assert_eq!(s.claude_model, "haiku");
+        assert_eq!(s.codex_model, "gpt-5");
+        assert_eq!(s.anthropic_model, d.anthropic_model);
+        assert_eq!(s.openai_model, "gpt-5");
+        assert_eq!(s.dictionary, vec!["Murmur".to_string(), "Kubernetes".to_string()]);
+        assert_eq!(s.context_styles.len(), 2);
+        assert!(!s.context_styles.contains_key("email"));
+        assert_eq!(s.wake_phrase, "hey there computer please");
+        assert_eq!(s.end_pause_ms, END_PAUSE_RANGE.0);
+        assert_eq!(Settings { end_pause_ms: 60_000, ..Default::default() }.normalized().end_pause_ms, END_PAUSE_RANGE.1);
+        assert_eq!(normalize_wake_phrase("  , "), "Hey Murmur");
+        assert_eq!(normalize_wake_phrase("Okay   Murmur"), "Okay Murmur");
     }
 }

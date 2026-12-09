@@ -91,6 +91,12 @@ jobs:
         shell: bash
         run: bash scripts/fetch-model.sh
       - run: npm ci
+      # No release with failing tests: UI lint + onboarding tests, then the Rust unit tests.
+      - name: Tests
+        shell: bash
+        run: |
+          npm test
+          cd src-tauri && cargo test --release --locked
       # macOS signing. A stable signature is what lets macOS keep Murmur's permissions across
       # updates: permissions belong to the signing certificate, not to one build.
       #  1. Developer ID (APPLE_CERTIFICATE...) when the repo has it: signed + notarized.

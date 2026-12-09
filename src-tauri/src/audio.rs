@@ -353,14 +353,64 @@ mod tests {
     }
 }
 
-/// Decides when a hands-free take is over. Adapts to the mic: tracks the background-noise level and
-/// treats anything clearly above it as speech, so quiet voices and laptop mics work. Natural pauses
-/// between phrases don't end the take; only a longer pause after real speech does.
+/// Minimum of the values seen over the last `window` (ms): the noise floor. Unlike "lowest value
+/// ever", one quiet reading (the meter's 0 before the mic's first callback) only lasts one window,
+/// and the floor follows a room that gets louder (a fan turning on) within that window.
+pub(crate) struct RollingMin {
+    window: f32,
+    /// (time, value), values increasing from front to back (a monotonic queue)
+    q: std::collections::VecDeque<(f32, f32)>,
+}
+
+impl RollingMin {
+    pub(crate) fn new(window_ms: f32) -> Self {
+        RollingMin { window: window_ms, q: std::collections::VecDeque::new() }
+    }
+
+    pub(crate) fn push(&mut self, t_ms: f32, v: f32) {
+        while self.q.back().is_some_and(|&(_, b)| b >= v) {
+            self.q.pop_back();
+        }
+        self.q.push_back((t_ms, v));
+        while self.q.front().is_some_and(|&(t, _)| t_ms - t > self.window) {
+            self.q.pop_front();
+        }
+    }
+
+    /// None until something was pushed.
+    pub(crate) fn min(&self) -> Option<f32> {
+        self.q.front().map(|&(_, v)| v)
+    }
+}
+
+/// Decides when a hands-free take is over.
+///
+/// A moment counts as the user speaking when the level is
+/// - clearly above the background noise (a rolling minimum, so it adapts to the room), and
+/// - not far below the user's own voice level, once that is known: people across the room, a TV
+///   or a call on speaker are quieter than the person at the mic, and must not hold the take open;
+/// - for at least `MIN_RUN_MS`: a click, a cough or a bumped desk doesn't restart the pause.
+///
+/// The take ends `pause_ms` after the user's last speech. Speaking again during that pause always
+/// keeps it going (the pause can't fire while a run of speech is under way).
 pub struct EndOfSpeech {
-    floor: f32,
+    floor: RollingMin,
+    /// the mic has delivered sound (the meter reads exactly 0 until its first callback)
+    live: bool,
+    /// typical level of the user's speech (None until they've said something)
+    voice: Option<f32>,
+    /// sum of levels in confirmed speech so far, to seed `voice` with a mean rather than one reading
+    voice_sum: f32,
+    voice_n: u32,
+    /// current run of above-gate sound: its length, whether it is long enough to be speech
+    run_ms: f32,
+    run_sum: f32,
+    run_n: u32,
+    run_confirmed: bool,
     speech_ms: f32,
     last_speech_ms: f32,
     t_ms: f32,
+    pause_ms: f32,
     fired: bool,
 }
 
@@ -371,15 +421,84 @@ impl Default for EndOfSpeech {
 }
 
 impl EndOfSpeech {
-    /// Pause after speech that ends the take.
-    pub const PAUSE_MS: f32 = 2200.0;
+    /// Default pause after speech that ends the take.
+    pub const PAUSE_MS: f32 = 1000.0;
+    /// Shortest / longest pause the setting may ask for.
+    pub const MIN_PAUSE_MS: f32 = 400.0;
+    pub const MAX_PAUSE_MS: f32 = 4000.0;
     /// Speech needed before a pause can end the take (ignores coughs, clicks, the start chime).
     pub const MIN_SPEECH_MS: f32 = 250.0;
+    /// The start chime plays through the speakers as the mic opens: don't count it as speech.
+    pub const GRACE_MS: f32 = 200.0;
     /// Give up if nothing was said at all.
     pub const NO_SPEECH_MS: f32 = 15_000.0;
+    /// How far above the noise floor speech must be (level units: 0.5 = 20 dB, so 0.12 ≈ 5 dB).
+    pub const ABOVE_FLOOR: f32 = 0.12;
+    /// Sound this far below the user's voice is someone else (0.2 ≈ 8 dB; a person 2–3 m away is
+    /// typically 12–15 dB quieter than the one at a laptop mic, a softer end of sentence ~6 dB).
+    pub const BELOW_VOICE: f32 = 0.2;
+    /// Shortest run of sound that is speech: clicks, taps and knocks are shorter.
+    pub const MIN_RUN_MS: f32 = 100.0;
+    /// Noise-floor window: long enough to always include a gap between words.
+    pub const FLOOR_WINDOW_MS: f32 = 2500.0;
+    /// Speech averaged into the user's voice level before it is used to ignore quieter sounds
+    /// (long enough that a cough or the first loud word doesn't set it).
+    pub const VOICE_LEARN_MS: f32 = 800.0;
 
     pub fn new() -> Self {
-        EndOfSpeech { floor: f32::MAX, speech_ms: 0.0, last_speech_ms: 0.0, t_ms: 0.0, fired: false }
+        Self::with_pause(Self::PAUSE_MS)
+    }
+
+    /// `pause_ms`: how long a pause after speech ends the take (clamped to a sane range).
+    pub fn with_pause(pause_ms: f32) -> Self {
+        let pause_ms = if pause_ms.is_finite() { pause_ms.clamp(Self::MIN_PAUSE_MS, Self::MAX_PAUSE_MS) } else { Self::PAUSE_MS };
+        EndOfSpeech {
+            floor: RollingMin::new(Self::FLOOR_WINDOW_MS),
+            live: false,
+            voice: None,
+            voice_sum: 0.0,
+            voice_n: 0,
+            run_ms: 0.0,
+            run_sum: 0.0,
+            run_n: 0,
+            run_confirmed: false,
+            speech_ms: 0.0,
+            last_speech_ms: 0.0,
+            t_ms: 0.0,
+            pause_ms,
+            fired: false,
+        }
+    }
+
+    pub fn pause_ms(&self) -> f32 {
+        self.pause_ms
+    }
+
+    /// The level a moment must exceed to be the user speaking.
+    fn gate(&self) -> f32 {
+        let floor = self.floor.min().unwrap_or(0.0);
+        // a long stretch of unbroken speech can lift the rolling floor toward the voice itself:
+        // keep the floor clearly below the voice so the user is never gated out
+        let floor = match self.voice {
+            Some(v) => floor.min(v - Self::BELOW_VOICE),
+            None => floor,
+        };
+        let gate = (floor + Self::ABOVE_FLOOR).max(Self::ABOVE_FLOOR);
+        match self.voice {
+            // only once the voice level is learned: a cough as the first sound mustn't set the bar
+            Some(v) if self.speech_ms >= Self::VOICE_LEARN_MS => gate.max(v - Self::BELOW_VOICE),
+            _ => gate,
+        }
+    }
+
+    fn learn_voice(&mut self, level: f32) {
+        self.voice_sum += level;
+        self.voice_n += 1;
+        self.voice = Some(match self.voice {
+            // a mean while learning, then a slow average that follows their level
+            Some(v) if self.speech_ms >= Self::VOICE_LEARN_MS => v + (level - v) * 0.05,
+            _ => self.voice_sum / self.voice_n as f32,
+        });
     }
 
     /// Feed one loudness sample (0..1) taken `dt_ms` after the previous one.
@@ -388,20 +507,44 @@ impl EndOfSpeech {
         if self.fired {
             return None;
         }
+        // one sample stands for at most ~100 ms: a stalled callback must not count as a long
+        // stretch of speech (or of silence)
+        let dt_ms = dt_ms.clamp(0.0, 100.0);
         self.t_ms += dt_ms;
-        // noise floor: follows quiet moments immediately, rises only very slowly
-        if level < self.floor {
-            self.floor = level;
-        } else {
-            self.floor += (level - self.floor) * 0.002;
+        // the meter reads exactly 0 until the mic delivers its first audio: not a noise reading
+        self.live |= level > 0.0;
+        if self.live {
+            self.floor.push(self.t_ms, level);
         }
-        let threshold = (self.floor + 0.12).max(0.12);
-        if level > threshold {
-            self.speech_ms += dt_ms;
-            self.last_speech_ms = self.t_ms;
+        if self.live && level > self.gate() && self.t_ms > Self::GRACE_MS {
+            self.run_ms += dt_ms;
+            self.run_sum += level;
+            self.run_n += 1;
+            if self.run_confirmed {
+                self.speech_ms += dt_ms;
+                self.learn_voice(level);
+                self.last_speech_ms = self.t_ms;
+            } else if self.run_ms >= Self::MIN_RUN_MS {
+                // long enough to be speech: the whole run counts
+                self.run_confirmed = true;
+                self.speech_ms += self.run_ms;
+                let mean = self.run_sum / self.run_n as f32;
+                for _ in 0..self.run_n {
+                    self.learn_voice(mean);
+                }
+                self.last_speech_ms = self.t_ms;
+            }
+        } else {
+            // a run that ended short (click, tap) is forgotten: it doesn't restart the pause
+            self.run_ms = 0.0;
+            self.run_sum = 0.0;
+            self.run_n = 0;
+            self.run_confirmed = false;
         }
         let spoke = self.speech_ms >= Self::MIN_SPEECH_MS;
-        let result = if spoke && self.t_ms - self.last_speech_ms >= Self::PAUSE_MS {
+        // never while sound is under way: if the user starts talking again in the pause, wait
+        let quiet = self.run_ms == 0.0;
+        let result = if spoke && quiet && self.t_ms - self.last_speech_ms >= self.pause_ms {
             Some(true)
         } else if !spoke && self.t_ms >= Self::NO_SPEECH_MS {
             Some(false)
@@ -418,7 +561,10 @@ mod eos_tests {
     use super::EndOfSpeech;
 
     fn run(levels: &[(f32, u32)]) -> Option<(bool, f32)> {
-        let mut e = EndOfSpeech::new();
+        run_with(EndOfSpeech::new(), levels)
+    }
+
+    fn run_with(mut e: EndOfSpeech, levels: &[(f32, u32)]) -> Option<(bool, f32)> {
         let mut t = 0.0;
         for &(level, ms) in levels {
             for _ in 0..(ms / 33) {
@@ -433,16 +579,47 @@ mod eos_tests {
 
     #[test]
     fn quiet_voice_with_pauses_is_not_cut_off() {
-        // real MacBook Air levels: quiet speech ≈ 0.25–0.35, room ≈ 0.02, 0.9 s and 1.6 s gaps between phrases
-        let r = run(&[(0.02, 400), (0.3, 1500), (0.03, 900), (0.26, 1200), (0.02, 1600), (0.33, 1000), (0.02, 1500)]);
+        // real MacBook Air levels: quiet speech ≈ 0.25–0.35, room ≈ 0.02, short gaps between phrases
+        let r = run(&[(0.02, 400), (0.3, 1500), (0.03, 600), (0.26, 1200), (0.02, 750), (0.33, 1000), (0.02, 700)]);
         assert_eq!(r, None, "stopped while the user was still mid-thought");
+        // with a long pause setting, 0.9 s and 1.6 s thinking gaps don't end the take either
+        let r = run_with(EndOfSpeech::with_pause(2200.0), &[(0.02, 400), (0.3, 1500), (0.03, 900), (0.26, 1200), (0.02, 1600), (0.33, 1000), (0.02, 1500)]);
+        assert_eq!(r, None);
     }
 
     #[test]
     fn stops_after_a_real_pause() {
+        // default: ~1 s after the last word, not 1.5–2 s
         let (spoke, t) = run(&[(0.02, 300), (0.3, 2000), (0.02, 4000)]).unwrap();
         assert!(spoke);
-        assert!((4400.0..4700.0).contains(&t), "fired at {t} ms");
+        assert!((3250.0..3450.0).contains(&t), "fired at {t} ms");
+    }
+
+    #[test]
+    fn live_pause_is_quicker() {
+        let (spoke, t) = run_with(EndOfSpeech::with_pause(700.0), &[(0.02, 300), (0.3, 1200), (0.02, 3000)]).unwrap();
+        assert!(spoke);
+        assert!((2150.0..2300.0).contains(&t), "fired at {t} ms");
+    }
+
+    #[test]
+    fn pause_is_clamped() {
+        assert_eq!(EndOfSpeech::with_pause(10.0).pause_ms(), EndOfSpeech::MIN_PAUSE_MS);
+        assert_eq!(EndOfSpeech::with_pause(1e9).pause_ms(), EndOfSpeech::MAX_PAUSE_MS);
+        assert_eq!(EndOfSpeech::with_pause(f32::NAN).pause_ms(), EndOfSpeech::PAUSE_MS);
+    }
+
+    #[test]
+    fn start_chime_and_stalls_are_not_speech() {
+        // chime right as the mic opens, then a stalled 2 s callback: neither counts as speech
+        let mut e = EndOfSpeech::new();
+        for _ in 0..5 {
+            assert_eq!(e.push(0.7, 33.0), None);
+        }
+        assert_eq!(e.push(0.7, 2000.0), None);
+        for _ in 0..60 {
+            assert_eq!(e.push(0.02, 33.0), None, "a chime + stall ended the take");
+        }
     }
 
     #[test]
@@ -462,5 +639,82 @@ mod eos_tests {
     fn a_click_is_not_speech() {
         let r = run(&[(0.02, 300), (0.6, 99), (0.02, 6000)]);
         assert_eq!(r, None);
+    }
+
+    // ── regressions: the take must end on the user's pause, whatever else the mic hears ──
+
+    #[test]
+    fn noisy_room_after_mic_warm_up_still_ends() {
+        // The meter reads 0 until the mic's first callback, then a fan / café at 0.22. That first
+        // zero must not pin the noise floor, or the fan counts as speech and the take never ends.
+        let (spoke, t) = run(&[(0.0, 132), (0.22, 600), (0.55, 1500), (0.22, 6000)]).unwrap();
+        assert!(spoke);
+        assert!((3200.0..3500.0).contains(&t), "fired at {t} ms, want ~1 s after the last word (2232 ms)");
+    }
+
+    #[test]
+    fn someone_else_talking_doesnt_hold_the_take_open() {
+        // the user (close to the mic, 0.55) stops; a colleague across the room keeps talking (0.25–0.33)
+        let mut levels = vec![(0.02, 300), (0.55, 2000)];
+        for i in 0..20 {
+            levels.push((if i % 2 == 0 { 0.33 } else { 0.25 }, 198));
+        }
+        let (spoke, t) = run(&levels).unwrap();
+        assert!(spoke);
+        assert!((3200.0..3500.0).contains(&t), "fired at {t} ms: the other speaker held the take open");
+    }
+
+    #[test]
+    fn a_blip_in_the_pause_doesnt_restart_the_wait() {
+        // a keyboard click 600 ms into the pause: the take still ends ~1 s after the last word
+        let (spoke, t) = run(&[(0.02, 297), (0.4, 1485), (0.02, 594), (0.7, 33), (0.02, 3000)]).unwrap();
+        assert!(spoke);
+        assert!((2700.0..2900.0).contains(&t), "fired at {t} ms, the click restarted the pause");
+    }
+
+    #[test]
+    fn speaking_again_in_the_pause_keeps_listening() {
+        // barge-in: the user starts talking again 0.97 s into a 1 s pause; the take must not end
+        // under them, and ends ~1 s after they finish the second phrase
+        let (spoke, t) = run(&[(0.02, 297), (0.4, 1485), (0.02, 957), (0.4, 1485), (0.02, 3000)]).unwrap();
+        assert!(spoke);
+        let second_ends = 297.0 + 1485.0 + 957.0 + 1485.0;
+        assert!(t > second_ends + 900.0 && t < second_ends + 1200.0, "fired at {t} ms (second phrase ended at {second_ends})");
+    }
+
+    #[test]
+    fn soft_end_of_sentence_is_not_cut_off() {
+        // the user's voice drops ~6 dB at the end of a sentence: still the user, still speech
+        let r = run(&[(0.02, 300), (0.55, 1500), (0.42, 990), (0.02, 900)]);
+        assert_eq!(r, None, "a softer last phrase was taken for someone else");
+    }
+
+    #[test]
+    fn a_loud_cough_first_doesnt_lock_out_a_quieter_voice() {
+        // cough (0.8, 165 ms), then normal speech at 0.35: the speech counts, and the take ends after it
+        let (spoke, t) = run(&[(0.02, 297), (0.8, 165), (0.02, 297), (0.35, 1980), (0.02, 3000)]).unwrap();
+        assert!(spoke);
+        let last = 297.0 + 165.0 + 297.0 + 1980.0;
+        assert!(t > last + 900.0 && t < last + 1200.0, "fired at {t} ms");
+    }
+
+    #[test]
+    fn long_unbroken_speech_is_never_gated_out() {
+        // 6 s without a single dip (longer than the floor window): still speech the whole time
+        let r = run(&[(0.02, 300), (0.5, 6000), (0.02, 600)]);
+        assert_eq!(r, None, "the rolling floor climbed into the voice and ended the take mid-speech");
+    }
+
+    #[test]
+    fn rolling_min_forgets_old_lows() {
+        let mut m = super::RollingMin::new(1000.0);
+        assert_eq!(m.min(), None);
+        m.push(0.0, 0.0);
+        m.push(500.0, 0.3);
+        assert_eq!(m.min(), Some(0.0));
+        m.push(1200.0, 0.4);
+        assert_eq!(m.min(), Some(0.3), "a reading older than the window still set the floor");
+        m.push(1300.0, 0.1);
+        assert_eq!(m.min(), Some(0.1));
     }
 }

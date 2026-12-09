@@ -86,6 +86,11 @@ front (its bundle id on macOS, its exe name on Windows) and uses that context's 
 | AI assistants | ChatGPT, Claude, Codex, Perplexity | Prompt |
 | Notes & docs | Notes, Notion, Obsidian, Word, Pages, Bear | your main style |
 
+**Websites count too (macOS).** In a browser (Safari, Chrome, Arc, Edge, Brave, Firefox, Opera, Vivaldi, Dia…)
+Murmur reads only the site's host through Accessibility, never the page, its title or the full URL: Gmail and
+Outlook on the web get Email, Slack/Discord/WhatsApp web get Casual, ChatGPT/Claude/Gemini get Prompt, Google Docs
+and Notion get your notes style. Unknown sites, and browsers on Windows, use your main style.
+
 Any other app uses your main style. With Prompt Mode on (menu bar), apps listed here still get their own style (a Slack message stays a message) and every other app gets a prompt. History shows which app and style each
 dictation used.
 
@@ -161,8 +166,10 @@ it. With no AI connected, Murmur still works and pastes the raw transcript.
 | Do this | Result |
 |---|---|
 | **Hold** the shortcut, talk, release | Dictate a sentence or a paragraph |
-| **Tap** the shortcut once | Hands-free: talk, then just stop. Murmur finishes by itself after a short pause (or tap again) |
-| **Esc** while listening | Cancel |
+| **Tap** the shortcut once | Hands-free: talk, then just stop. Murmur finishes about 1 s after you stop (0.7 s at most in chat apps and after "Hey Murmur"; adjustable in **Shortcut → Stop after a pause of**), or tap again |
+| Click **■** on the pill | Stop now: while listening, finish at once and write what you said; while transcribing or polishing, drop the result (nothing is pasted). Also in the menu bar as **Stop Dictation** |
+| **Esc** | Cancel (while listening), or drop the result (while transcribing or polishing) |
+| Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**) |
 | Say "new paragraph", "new line", "comma", "question mark"… | Formatting, typed for you |
 
 A floating pill at the bottom of the screen shows live waves while you talk, then *Transcribing → Polishing → ✓*.

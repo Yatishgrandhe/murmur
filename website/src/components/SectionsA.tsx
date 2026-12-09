@@ -2,7 +2,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useLive, useTick, useTyped } from '../hooks';
 import { PASTE, SHORTCUT, type OS } from '../site';
-import { Key, Keys, MacWindow, Pill } from './Mock';
+import { Key, Keys, MacWindow, Pill, StopGlyph } from './Mock';
 import { Waveform } from './Waveform';
 
 /* ---------- Segmented control (real UI, used in several sections) ---------- */
@@ -48,7 +48,7 @@ const TONES = {
 } as const;
 type Tone = keyof typeof TONES;
 const TONE_LABEL: Record<Tone, string> = { clean: 'Clean', polished: 'Polished', casual: 'Casual', email: 'Email', prompt: '✦ Prompt', custom: 'Custom' };
-const TONE_NOTE: Partial<Record<Tone, string>> = { prompt: 'Prompt turns what you say into a structured prompt for an AI.', custom: 'Custom follows your own instructions. Here: “bullet points”.' };
+const TONE_NOTE: Partial<Record<Tone, string>> = { prompt: 'Prompt turns what you say into a structured prompt for an AI. Say “no questions” and it tells the AI to go ahead on stated assumptions.', custom: 'Custom follows your own instructions. Here: “bullet points”.' };
 
 export function Mess() {
   const ref = useRef<HTMLElement>(null);
@@ -127,11 +127,11 @@ export function Shortcut({ os }: { os: OS }) {
         </div>
         <ul className="shortcut-lines">
           <li><Keys keys={keys} /><span><b>Hold</b> to talk. Let go and it’s pasted where your cursor is.</span></li>
-          <li><Keys keys={keys} /><span><b>Tap once</b> for hands-free. It stops when you pause, or tap again to finish.</span></li>
-          <li><Keys keys={['Esc']} /><span><b>Cancel.</b> Nothing gets typed.</span></li>
+          <li><Keys keys={keys} /><span><b>Tap once</b> for hands-free. It ends about a second after you stop talking, or tap again to finish.</span></li>
+          <li><kbd className="kbds" aria-label="Stop button, or Esc"><StopGlyph className="pill-stop--inline" /><kbd className="kbd" aria-hidden>Esc</kbd></kbd><span><b>Stop</b> on the pill ends the take now and still writes it. <b>Esc</b> cancels: nothing gets typed.</span></li>
           <li><Keys keys={PASTE[os]} /><span><b>Paste it again.</b> The last dictation stays on the clipboard, even if no text field had focus.</span></li>
         </ul>
-        <p className="shortcut-note">Want different keys? Change them in Murmur › Shortcut.</p>
+        <p className="shortcut-note">Want different keys, or a shorter or longer pause (0.6 to 3 s)? Change them in Murmur › Shortcut.</p>
       </div>
     </section>
   );
@@ -150,10 +150,10 @@ export function Wake({ os }: { os: OS }) {
         <blockquote className="wake-quote">“Hey Murmur, tell John I’m running late.”</blockquote>
         <Waveform level={level} bars={72} color="#ffffff" className="wake-meter" />
         <p className="wake-line">
-          Say “Hey Murmur”, pause, then talk. Or say it all in one breath. It’s off until you turn it on in Murmur › Shortcut.{' '}
+          Say “Hey Murmur”, pause, then talk. Or say it all in one breath. It wraps up within 0.7 s of you going quiet, since it’s a live conversation. It’s off until you turn it on in Murmur › Shortcut.{' '}
           {os === 'windows'
             ? 'Windows’ offline phrase recognizer listens for it, so background audio isn’t uploaded.'
-            : 'Your Mac listens for it with on-device recognition where your Mac supports it.'}
+            : 'Your Mac listens for it on-device with the bundled speech model. It catches the usual mis-hearings (“Hey, Mermer”, “Heymurmur”, an “um” first) and ignores everything else.'}
         </p>
       </div>
     </section>
@@ -165,7 +165,7 @@ export function Wake({ os }: { os: OS }) {
 const APPS = [
   { id: 'code', title: 'llm.rs — Editor', app: 'VS Code', style: 'Clean', text: '// fall back to the raw transcript if the AI call fails', kind: 'code' },
   { id: 'notes', title: 'Notes', app: 'Notes', style: 'Your main style', text: 'Buy oat milk, eggs, and the good coffee.', kind: 'notes' },
-  { id: 'mail', title: 'New Message', app: 'Mail', style: 'Email', text: 'Hi Sam, thanks for the notes. I’ll send the revised deck by Friday. Best, Alex', kind: 'mail' },
+  { id: 'mail', title: 'mail.google.com', app: 'Gmail on the web', style: 'Email', text: 'Hi Sam, thanks for the notes. I’ll send the revised deck by Friday. Best, Alex', kind: 'mail' },
   { id: 'chat', title: '#launch', app: 'Slack', style: 'Casual', text: 'can we push the demo to 3? still fixing the pill animation', kind: 'chat' },
 ] as const;
 type App = (typeof APPS)[number];
@@ -222,12 +222,12 @@ export function Everywhere() {
       <div className="wrap everywhere-inner">
         <div className="everywhere-copy">
           <h2>It writes for the app you’re in</h2>
-          <p className="body">Casual in Slack, a ready-to-send email in Mail, exact text in your code editor, a full prompt in ChatGPT or Claude. Murmur sees which app is in front and picks the style. You can change any of them.</p>
+          <p className="body">Casual in Slack, a ready-to-send email in Mail or Gmail, exact text in your code editor, a full prompt in ChatGPT or Claude. Murmur sees which app, or in a browser which website, is in front and picks the style. You can change any of them.</p>
           <p className="fit-now" aria-live="polite">
             <span className="fit-k">In {order[order.length - 1].app}</span>
             <span className="fit-v">{order[order.length - 1].style}</span>
           </p>
-          <p className="fit-fine">It reads only which app is in front, never what’s on screen. If you can type in it, Murmur can paste into it.</p>
+          <p className="fit-fine">It reads only which app is in front and, in a browser on a Mac, the site’s host name: never the page, its title or the full address. On Windows, browsers get your main style. If you can type in it, Murmur can paste into it.</p>
         </div>
         <div className="fan">
           {order.map((a, k) => {

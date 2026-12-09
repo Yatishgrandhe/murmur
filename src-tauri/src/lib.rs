@@ -52,6 +52,9 @@ struct Session {
     style: String,
     /// Text that was selected when the shortcut was pressed: the speech says how to change it.
     selection: Option<String>,
+    /// Settings as they were at the press (style already chosen): the rewriter was started with
+    /// them, so transcribing and delivering use the same ones even if settings change mid-take.
+    settings: Settings,
 }
 
 pub struct Core {
@@ -61,6 +64,9 @@ pub struct Core {
     /// When Murmur was last used (a dictation started or finished): updates wait for a quiet moment.
     last_active: Mutex<Instant>,
     mode: Mutex<Mode>,
+    /// Bumped by every dictation and by the stop button: a pipeline whose number is no longer
+    /// current was stopped, and must not show anything, paste anything or reset the mode.
+    run: std::sync::atomic::AtomicU64,
     session: Mutex<Option<Session>>,
     history: Mutex<Vec<HistoryItem>>,
     registered: Mutex<Option<String>>,
@@ -112,7 +118,55 @@ fn emit_phase(app: &AppHandle, phase: &'static str, text: Option<String>, detail
             }
         });
     }
+    // the pill is click-through except while there is something to stop
+    let active = matches!(phase, "listening" | "transcribing" | "rewriting");
+    if let Some(w) = app.get_webview_window("overlay") {
+        let _ = w.set_ignore_cursor_events(!active);
+    }
+    if let Some(item) = DICTATE_ITEM.get() {
+        let _ = item.set_text(if active { "Stop Dictation" } else { "Start Dictation" });
+    }
     let _ = app.emit("phase", Phase { phase, text, detail, hands_free });
+}
+
+/// The tray's Start/Stop Dictation item (its label follows the phase).
+static DICTATE_ITEM: std::sync::OnceLock<MenuItem<tauri::Wry>> = std::sync::OnceLock::new();
+/// The tray's Prompt Mode check (kept in step when the style changes in the settings window).
+static PROMPT_ITEM: std::sync::OnceLock<CheckMenuItem<tauri::Wry>> = std::sync::OnceLock::new();
+
+fn run_id(c: &Core) -> u64 {
+    c.run.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The stop button (overlay, tray, Esc while processing): ends listening at once and processes
+/// what was said; while transcribing/rewriting, abandons the result so nothing is pasted.
+fn stop(app: &AppHandle) {
+    let c = core(app);
+    let m = *c.mode.lock();
+    report("stop", serde_json::json!({"mode": format!("{m:?}")}));
+    match m {
+        Mode::Holding | Mode::HandsFree => finish(app, &c),
+        Mode::Processing => abort(app, &c),
+        Mode::Idle => {}
+    }
+}
+
+fn abort(app: &AppHandle, c: &Arc<Core>) {
+    {
+        let mut m = c.mode.lock();
+        if *m != Mode::Processing {
+            return;
+        }
+        c.run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *m = Mode::Idle;
+    }
+    let _ = app.global_shortcut().unregister("Escape");
+    emit_phase(app, "idle", None, Some("Stopped".into()), false);
+}
+
+#[tauri::command]
+fn stop_dictation(app: AppHandle) {
+    stop(&app);
 }
 
 // ───────────────────────────── dictation state machine ─────────────────────────────
@@ -128,7 +182,7 @@ fn on_press(app: &AppHandle) {
         Mode::Idle => {
             *m = Mode::Holding;
             drop(m);
-            begin(app, &c, false);
+            begin(app, &c, false, false);
         }
         Mode::HandsFree => {
             drop(m);
@@ -156,15 +210,22 @@ fn on_release(app: &AppHandle) {
     }
 }
 
-fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
+/// Voice editing reads the selected text only when it is on and an AI can do the edit.
+fn reads_selection(s: &Settings) -> bool {
+    s.voice_edit && s.provider != "off"
+}
+
+/// `from_wake`: started by the wake word, i.e. someone talking live: a shorter pause ends the take.
+fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool, from_wake: bool) {
     *c.last_active.lock() = Instant::now();
+    c.run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut s = c.settings.lock().clone();
     // the app the text will go into decides the style (before the rewriter warms up with it)
     let front = apps::frontmost();
     s.style = apps::style_for(&s, &front);
     // Selected text + shortcut = voice editing ("make this shorter"). Read it now, while that app
     // still has focus and the selection is what the user is looking at.
-    let selection = if s.voice_edit && s.provider != "off" && paste::accessibility_ok() { selection::selected_text() } else { None };
+    let selection = if reads_selection(&s) && paste::accessibility_ok() { selection::selected_text() } else { None };
     if selection.is_some() {
         s.style = "edit".into();
     }
@@ -186,22 +247,26 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
             return;
         }
     }
-    report("press", serde_json::json!({"provider": s.provider, "model": s.model, "accessibility": paste::accessibility_ok()}));
+    report("press", serde_json::json!({"provider": s.provider, "voice": stt::engine_for(&s), "accessibility": paste::accessibility_ok()}));
     position_overlay(app);
     if s.sounds {
         audio::blip(audio::Blip::Start);
     }
     let (a2, c2) = (app.clone(), c.clone());
-    let vad = Arc::new(Mutex::new((audio::EndOfSpeech::new(), Instant::now())));
+    // live conversation (a chat app, or started by voice): end the take after a short pause
+    let live = from_wake || apps::context_of(&front) == Some("chat");
+    let pause_ms = if live { s.end_pause_ms.min(settings::LIVE_PAUSE_MS) } else { s.end_pause_ms };
+    let vad = Arc::new(Mutex::new((audio::EndOfSpeech::with_pause(pause_ms as f32), Instant::now())));
     let on_level = move |level: f32| {
         let _ = a2.emit_to("overlay", "level", level);
-        // Hands-free: stop by itself once you've spoken and then paused.
-        if *c2.mode.lock() != Mode::HandsFree {
-            return;
-        }
         let mut v = vad.lock();
         let dt = v.1.elapsed().as_secs_f32() * 1000.0;
         v.1 = Instant::now();
+        // Hands-free: stop by itself once you've spoken and then paused. (The clock above keeps
+        // running while the shortcut is held, so a tap that turns hands-free starts with a sane dt.)
+        if *c2.mode.lock() != Mode::HandsFree {
+            return;
+        }
         let trigger = v.0.push(level, dt);
         if let Some(spoke) = trigger {
             let (a3, c3) = (a2.clone(), c2.clone());
@@ -235,8 +300,8 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool) {
         stt::start_live(&s.language, &s.dictionary)
     };
     // the log gets the selection's length only, never its text
-    report("target_app", serde_json::json!({"context": apps::context_of(&front), "style": s.style, "selection_chars": selection.as_ref().map(|t| t.chars().count())}));
-    *c.session.lock() = Some(Session { rec, pending, live, started: Instant::now(), style: s.style.clone(), app: front, selection });
+    report("target_app", serde_json::json!({"context": apps::context_of(&front), "style": s.style, "pause_ms": pause_ms, "selection_chars": selection.as_ref().map(|t| t.chars().count())}));
+    *c.session.lock() = Some(Session { rec, pending, live, started: Instant::now(), style: s.style.clone(), app: front, selection, settings: s });
 }
 
 fn finish(app: &AppHandle, c: &Arc<Core>) {
@@ -248,15 +313,22 @@ fn finish(app: &AppHandle, c: &Arc<Core>) {
         }
         *m = Mode::Processing;
     }
-    let _ = app.global_shortcut().unregister("Escape");
     let Some(sess) = c.session.lock().take() else {
         *c.mode.lock() = Mode::Idle;
+        let _ = app.global_shortcut().unregister("Escape");
         return;
     };
+    // Esc stays registered while processing: it (or the stop button) abandons the result
     let (app, c) = (app.clone(), c.clone());
+    let run = run_id(&c);
     std::thread::spawn(move || {
-        pipeline(&app, &c, sess);
-        *c.mode.lock() = Mode::Idle;
+        pipeline(&app, &c, sess, run);
+        let mut m = c.mode.lock();
+        if run_id(&c) == run {
+            *m = Mode::Idle;
+            drop(m);
+            let _ = app.global_shortcut().unregister("Escape");
+        }
     });
 }
 
@@ -287,8 +359,8 @@ fn cancel_with(app: &AppHandle, msg: &str) {
     emit_phase(app, "idle", None, Some(msg.into()), false);
 }
 
-fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
-    let mut s = c.settings.lock().clone();
+fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
+    let mut s = sess.settings.clone();
     s.style = sess.style.clone();
     *c.last_app.lock() = sess.app.name.clone();
     if s.sounds {
@@ -311,6 +383,9 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
         Ok(a) => a,
         Err(e) => return fail(e, pending),
     };
+    if run_id(c) != run {
+        return; // stopped
+    }
     let seconds = audio.len() as f32 / 16_000.0;
     let peak = audio.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     report("audio", serde_json::json!({"seconds": seconds, "peak": peak, "speech": audio::has_speech(&audio), "device": *audio::LAST_DEVICE.lock()}));
@@ -328,6 +403,12 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
     let t_stt = Instant::now();
     let (heard, engine) = stt::dictate(live, &audio, &s);
     report("stt", serde_json::json!({"ms": t_stt.elapsed().as_millis() as u64, "ok": heard.is_ok(), "engine": engine}));
+    if run_id(c) != run {
+        if let Ok(p) = pending {
+            p.cancel();
+        }
+        return; // stopped while transcribing
+    }
     let raw = match heard {
         Ok(t) => llm::apply_voice_commands(&t),
         Err(e) => return fail(e, pending),
@@ -340,13 +421,13 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session) {
         return;
     }
 
-    deliver(app, c, &s, raw, pending, seconds, t0, selection);
+    deliver(app, c, &s, raw, pending, seconds, t0, selection, run);
 }
 
 /// Rewrites `raw` (if an AI is set up), types/copies the result, and records it in history.
 /// With a `selection`, `raw` is an instruction for it and the result replaces the selected text.
 #[allow(clippy::too_many_arguments)]
-fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>) {
+fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>, run: u64) {
     let mut warning = None;
     let mut used = s.provider.clone();
     if let Some(sel) = selection {
@@ -361,7 +442,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
             Ok(t) if !t.trim().is_empty() => {
                 let prov = s.provider.clone();
                 std::thread::spawn(move || setup::mark_verified(&prov, account_for(&prov)));
-                return type_and_record(app, c, s, raw, t, used, None, seconds, t0);
+                return type_and_record(app, c, s, raw, t, used, None, seconds, t0, run);
             }
             Ok(_) => warning = Some("The AI returned nothing, so the selection wasn't changed.".to_string()),
             Err(e) => {
@@ -370,6 +451,9 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
                 }
                 warning = Some(format!("Couldn't edit the selection: {e}"));
             }
+        }
+        if run_id(c) != run {
+            return;
         }
         report("error", serde_json::json!(warning));
         if s.sounds {
@@ -391,7 +475,10 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
             }
             None => {
                 emit_phase(app, "rewriting", Some(raw.clone()), Some(if s.style == "prompt" { format!("prompt:{}", llm::provider_label(&s.provider)) } else { llm::provider_label(&s.provider).into() }), false);
-                p.finish(&raw).map(|t| llm::scrub(&t, &raw)).inspect(|_| {
+                p.finish(&raw).map(|t| llm::scrub(&t, &raw)).map(|t| {
+                    // Prompt Mode with questions off, or "no questions" said aloud: no question line, whatever the model wrote
+                    if s.style == "prompt" && (!s.prompt_questions || llm::forbids_questions(&raw)) { llm::strip_questions(&t) } else { t }
+                }).inspect(|_| {
                     let prov = s.provider.clone();
                     std::thread::spawn(move || setup::mark_verified(&prov, account_for(&prov)));
                 }).unwrap_or_else(|e| {
@@ -411,12 +498,16 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         }
     };
 
-    type_and_record(app, c, s, raw, text, used, warning, seconds, t0);
+    type_and_record(app, c, s, raw, text, used, warning, seconds, t0, run);
 }
 
 /// Types (or copies) the final text into the app in front and adds it to history.
 #[allow(clippy::too_many_arguments)]
-fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant) {
+fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant, run: u64) {
+    if run_id(c) != run {
+        report("result", serde_json::json!({"stopped": true}));
+        return; // the stop button was pressed while this was being written: paste nothing
+    }
     let mut copied = false;
     let selftest_no_paste = std::env::var_os("MURMUR_SELFTEST").is_some() && std::env::var_os("MURMUR_SELFTEST_PASTE").is_none();
     if selftest_no_paste {
@@ -472,7 +563,7 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
         let s = c.settings.lock().clone();
         // macOS checks clips with the bundled model (or Apple's on-device recognizer); Windows uses
         // its offline phrase recognizer
-        let local_wake = cfg!(target_os = "macos") && local_stt::ready() && matches!(s.language.as_str(), "en" | "auto");
+        let local_wake = wake_uses_local(&s.language, cfg!(target_os = "macos"), local_stt::ready());
         if !s.wake_word || !(local_wake || stt::system_status().ready) || !matches!(perms::check().mic, "granted" | "unknown") {
             announced = false;
             std::thread::sleep(Duration::from_millis(700));
@@ -487,17 +578,17 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
             // Windows' offline phrase recognizer listens for the wake phrase itself.
             let (c2, app2, phrase) = (c.clone(), app.clone(), s.wake_phrase.clone());
             let stop = {
-                let (c3, phrase) = (c.clone(), phrase.clone());
+                let (c3, phrase, lang) = (c.clone(), phrase.clone(), s.language.clone());
                 move || {
                     let s = c3.settings.lock();
-                    !s.wake_word || s.wake_phrase != phrase
+                    !s.wake_word || s.wake_phrase != phrase || s.language != lang
                 }
             };
             let res = stt::listen_for_phrase(&phrase, &s.language, stop, move || {
-                if *c2.mode.lock() != Mode::Idle {
+                report("wake_hit", serde_json::json!({"with_command": false}));
+                if !claim_wake(&c2, "") {
                     return;
                 }
-                report("wake_hit", serde_json::json!({"with_command": false}));
                 let (a, c) = (app2.clone(), c2.clone());
                 std::thread::spawn(move || on_wake(&a, &c, String::new()));
             });
@@ -510,10 +601,11 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
         #[allow(unreachable_code)]
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut seg = wake::Segmenter::new();
-        let (app2, c2, stop2) = (app.clone(), c.clone(), stop.clone());
+        let (app2, c2, stop2, lang) = (app.clone(), c.clone(), stop.clone(), s.language.clone());
         let res = audio::stream_mic(stop.clone(), move |chunk| {
             let s = c2.settings.lock().clone();
-            if !s.wake_word {
+            // turned off, or a new language (which may need the other recognizer): start over
+            if !s.wake_word || s.language != lang {
                 stop2.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
@@ -534,7 +626,11 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
                 report("wake_clip", serde_json::json!({"seconds": clip.len() as f32 / 16_000.0, "matched": hit.is_some()}));
                 if let Some(rest) = hit {
                     report("wake_hit", serde_json::json!({"with_command": !rest.is_empty()}));
-                    on_wake(&app2, &c2, rest);
+                    // the rewrite can take seconds: run it off the mic thread so the stream keeps draining
+                    if claim_wake(&c2, &rest) {
+                        let (a, c) = (app2.clone(), c2.clone());
+                        std::thread::spawn(move || on_wake(&a, &c, rest));
+                    }
                     seg.reset();
                     break;
                 }
@@ -547,17 +643,28 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
     }
 }
 
+/// Which recognizer checks wake-word clips: the bundled English model on macOS when it fits the
+/// language, otherwise the OS recognizer (Apple's on-device one, or Windows' phrase recognizer).
+fn wake_uses_local(language: &str, macos: bool, local_ready: bool) -> bool {
+    macos && local_ready && matches!(language, "en" | "auto" | "")
+}
+
+/// Moves Idle → Processing (a spoken command) or Idle → HandsFree (just the phrase) right away, on
+/// the wake thread, so a second clip can't start another dictation. False if one is running.
+fn claim_wake(c: &Core, rest: &str) -> bool {
+    let mut m = c.mode.lock();
+    if *m != Mode::Idle {
+        return false;
+    }
+    *m = if rest.split_whitespace().count() >= 2 { Mode::Processing } else { Mode::HandsFree };
+    true
+}
+
+/// Runs after `claim_wake` succeeded.
 fn on_wake(app: &AppHandle, c: &Arc<Core>, rest: String) {
-    let words = rest.split_whitespace().count();
-    if words >= 2 {
+    if rest.split_whitespace().count() >= 2 {
         // "Hey Murmur, tell John I'm late" → rewrite and type the command right away
-        {
-            let mut m = c.mode.lock();
-            if *m != Mode::Idle {
-                return;
-            }
-            *m = Mode::Processing;
-        }
+        let run = c.run.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         position_overlay(app);
         let mut s = c.settings.lock().clone();
         let front = apps::frontmost();
@@ -566,19 +673,19 @@ fn on_wake(app: &AppHandle, c: &Arc<Core>, rest: String) {
         if s.sounds {
             audio::blip(audio::Blip::Stop);
         }
+        let _ = app.global_shortcut().register("Escape");
         let raw = llm::apply_voice_commands(&rest);
         let pending = llm::Pending::start(&s);
-        deliver(app, c, &s, raw, pending, 0.0, Instant::now(), None);
-        *c.mode.lock() = Mode::Idle;
-    } else {
-        // just "Hey Murmur" → start listening hands-free (stops by itself after a pause)
+        deliver(app, c, &s, raw, pending, 0.0, Instant::now(), None, run);
         let mut m = c.mode.lock();
-        if *m != Mode::Idle {
-            return;
+        if run_id(c) == run {
+            *m = Mode::Idle;
+            drop(m);
+            let _ = app.global_shortcut().unregister("Escape");
         }
-        *m = Mode::HandsFree;
-        drop(m);
-        begin(app, c, true);
+    } else {
+        // just "Hey Murmur" → start listening hands-free (stops by itself after a short pause)
+        begin(app, c, true, true);
     }
 }
 
@@ -884,29 +991,44 @@ fn get_state(c: CoreRef, app: AppHandle) -> serde_json::Value {
 }
 
 #[tauri::command]
-fn save_settings(app: AppHandle, c: CoreRef, new: Settings) -> Result<(), String> {
+fn save_settings(app: AppHandle, c: CoreRef, new: Settings) -> Result<Settings, String> {
+    // cleaned (trimmed, defaults for blanks, wake phrase and pause in range); sent back so the
+    // settings page shows what is actually in use
+    let new = new.normalized();
     let old = c.settings.lock().clone();
     if new.shortcut != old.shortcut {
         register_shortcut(&app, &c, &new.shortcut)?;
     }
     settings::save(&settings_path(), &new);
     stt::configure(&new);
-    *c.settings.lock() = new;
-    Ok(())
+    if let Some(item) = PROMPT_ITEM.get() {
+        let _ = item.set_checked(new.style == "prompt");
+    }
+    *c.settings.lock() = new.clone();
+    Ok(new)
 }
 
 fn register_shortcut(app: &AppHandle, c: &Core, accel: &str) -> Result<(), String> {
     let gs = app.global_shortcut();
     let sc: tauri_plugin_global_shortcut::Shortcut = accel.parse().map_err(|e| format!("Invalid shortcut: {e}"))?;
-    if let Some(prev) = c.registered.lock().take() {
-        let _ = gs.unregister(prev.as_str());
+    let prev = c.registered.lock().take();
+    if let Some(p) = &prev {
+        let _ = gs.unregister(p.as_str());
     }
     match gs.register(sc) {
         Ok(()) => {
             *c.registered.lock() = Some(accel.to_string());
             Ok(())
         }
-        Err(e) => Err(format!("That shortcut is taken by another app ({e}). Try a different one.")),
+        Err(e) => {
+            // keep the shortcut that worked: a refused new one must not leave Murmur with none
+            if let Some(p) = prev {
+                if gs.register(p.as_str()).is_ok() {
+                    *c.registered.lock() = Some(p);
+                }
+            }
+            Err(format!("That shortcut is taken by another app ({e}). Try a different one."))
+        }
     }
 }
 
@@ -1053,7 +1175,7 @@ struct Rewrite {
 /// "Try it" in settings: rewrite typed text with the current AI settings.
 #[tauri::command]
 async fn test_rewrite(c: CoreRef<'_>, text: String, settings: Option<Settings>) -> Result<Rewrite, String> {
-    let s = settings.unwrap_or_else(|| c.settings.lock().clone());
+    let s = settings.map(Settings::normalized).unwrap_or_else(|| c.settings.lock().clone());
     tauri::async_runtime::spawn_blocking(move || {
         let t = Instant::now();
         let p = llm::Pending::start(&s)?;
@@ -1119,7 +1241,7 @@ fn quit(app: AppHandle) {
 // ───────────────────────────── app ─────────────────────────────
 
 pub fn run() {
-    let settings: Settings = settings::load(&settings_path());
+    let settings: Settings = settings::load::<Settings>(&settings_path()).normalized();
     stt::configure(&settings);
     if settings.voice == "chatgpt" {
         std::thread::spawn(chatgpt_stt::keep_fresh);
@@ -1130,6 +1252,7 @@ pub fn run() {
         last_app: Mutex::new(String::new()),
         last_active: Mutex::new(Instant::now()),
         mode: Mutex::new(Mode::Idle),
+        run: std::sync::atomic::AtomicU64::new(0),
         session: Mutex::new(None),
         history: Mutex::new(history),
         registered: Mutex::new(None),
@@ -1145,7 +1268,12 @@ pub fn run() {
                 .with_handler(|app, sc, ev| {
                     if sc.matches(Modifiers::empty(), Code::Escape) {
                         if ev.state() == ShortcutState::Pressed {
-                            cancel(app);
+                            // listening: throw the take away; processing: abandon the result
+                            if *core(app).mode.lock() == Mode::Processing {
+                                abort(app, &core(app));
+                            } else {
+                                cancel(app);
+                            }
                         }
                         return;
                     }
@@ -1183,6 +1311,7 @@ pub fn run() {
             set_launch_at_login,
             pause_shortcut,
             ui_report,
+            stop_dictation,
             quit
         ])
         .on_window_event(|w, ev| {
@@ -1256,10 +1385,12 @@ pub fn run() {
 
             let open = MenuItem::with_id(app, "open", "Open Murmur…", true, None::<&str>)?;
             let dictate = MenuItem::with_id(app, "dictate", "Start Dictation", true, None::<&str>)?;
+            let _ = DICTATE_ITEM.set(dictate.clone());
             let history = MenuItem::with_id(app, "history", "History", true, None::<&str>)?;
             let prompt_on = state.settings.lock().style == "prompt";
             let prompt_mode = CheckMenuItem::with_id(app, "prompt", "Prompt Mode: turn speech into AI prompts", true, prompt_on, None::<&str>)?;
             let prompt_item = prompt_mode.clone();
+            let _ = PROMPT_ITEM.set(prompt_mode.clone());
             let quit = MenuItem::with_id(app, "quit", "Quit Murmur", true, Some("CmdOrCtrl+Q"))?;
             let update = MenuItem::with_id(app, "update", "Check for Updates…", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&dictate, &prompt_mode, &PredefinedMenuItem::separator(app)?, &open, &history, &update, &PredefinedMenuItem::separator(app)?, &quit])?;
@@ -1316,14 +1447,17 @@ pub fn run() {
                         if *m == Mode::Idle {
                             *m = Mode::HandsFree;
                             drop(m);
-                            begin(app, &c, true);
+                            begin(app, &c, true, false);
                         } else {
                             drop(m);
-                            finish(app, &c);
+                            stop(app);
                         }
                     }
                     "quit" => {
-                        updater::install_on_quit();
+                        // a downloaded update installs on quit only while automatic updates are on
+                        if core(app).settings.lock().auto_update {
+                            updater::install_on_quit();
+                        }
                         app.exit(0)
                     }
                     _ => {}
@@ -1384,4 +1518,33 @@ pub fn run() {
                 show_main(app, None);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_check_engine_follows_language() {
+        // macOS, model loaded: English (or the system language) uses the bundled model
+        assert!(wake_uses_local("en", true, true));
+        assert!(wake_uses_local("auto", true, true));
+        // other languages need the OS recognizer, which knows them
+        assert!(!wake_uses_local("fr", true, true));
+        assert!(!wake_uses_local("ja", true, true));
+        // no model, or Windows (its own phrase recognizer)
+        assert!(!wake_uses_local("en", true, false));
+        assert!(!wake_uses_local("en", false, true));
+    }
+
+    #[test]
+    fn voice_edit_reads_the_selection_only_when_on() {
+        let mut s = Settings::default();
+        assert!(reads_selection(&s));
+        s.voice_edit = false;
+        assert!(!reads_selection(&s));
+        s.voice_edit = true;
+        s.provider = "off".into();
+        assert!(!reads_selection(&s), "no AI to do the edit");
+    }
 }

@@ -27,8 +27,7 @@ speech-recognition mistakes.\n\
 (audience, scope, quality bar, edge cases, things to avoid). Do not invent facts about their situation.\n\
 - Structure it in Markdown, addressed to the assistant in second person, using the sections that fit:\n\
   **Role** (one line), **Goal**, **Context**, **Requirements** (bullets), **Steps** (if a process helps), \
-**Constraints** (what to avoid), **Output format** (exactly what the answer should look like), and a final line \
-asking the assistant to state its assumptions or ask up to 3 clarifying questions if something essential is missing.\n\
+**Constraints** (what to avoid), **Output format** (exactly what the answer should look like){QUESTIONS}\n\
 - Be specific and actionable; no fluff, no generic advice. Usually 150-400 words; short asks get shorter prompts.\n\
 - Questions and requests for information ARE requests: turn them into a prompt too. Only if the transcript is \
 clearly not addressed to an AI at all (a greeting, an apology, a test phrase) output the transcript itself, \
@@ -38,6 +37,63 @@ repeat them. That includes everything about your own environment: working direct
 system, shell, git status, dates, model names. It describes the dictation app's sandbox, not the speaker, so never \
 put it in the prompt (not even under Context).\n\
 - Output ONLY the prompt.\n";
+
+/// The prompt's closing line, when clarifying questions are allowed.
+const QUESTIONS_ON: &str = ", and a final line asking the assistant to state its assumptions or ask up to 3 \
+clarifying questions if something essential is missing. If the speaker says not to ask questions (\"no questions\", \
+\"don't ask me anything\", \"just do it\"), leave that line out and tell the assistant to proceed on reasonable, \
+stated assumptions instead";
+/// …and when they are off (setting, or the speaker said so): never invite questions.
+const QUESTIONS_OFF: &str = ", and a final line telling the assistant to proceed without asking clarifying \
+questions, making reasonable assumptions and stating them. Never ask the assistant to ask questions, and never \
+offer it questions to ask";
+
+/// The speaker told the prompt not to ask them anything ("no questions", "don't ask me questions").
+pub fn forbids_questions(spoken: &str) -> bool {
+    let t: String = spoken.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
+    let t = format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" ").replace('\u{2019}', "'"));
+    const PHRASES: [&str; 14] = [
+        " no questions ", " no clarifying questions ", " no follow up questions ", " without asking questions ",
+        " without asking any questions ", " without questions ", " don't ask questions ", " dont ask questions ",
+        " don't ask any questions ", " don't ask me questions ", " don't ask me any questions ", " do not ask questions ",
+        " do not ask any questions ", " don't ask clarifying questions ",
+    ];
+    PHRASES.iter().any(|p| t.contains(p))
+        || ((t.contains(" don't ask ") || t.contains(" do not ask ") || t.contains(" never ask ") || t.contains(" dont ask "))
+            && (t.contains("question") || t.contains(" anything ")))
+}
+
+/// A generated prompt line that invites the assistant to ask clarifying questions.
+fn invites_questions(line: &str) -> bool {
+    let l = line.to_lowercase();
+    let negated = ["do not ask", "don't ask", "dont ask", "without asking", "never ask", "no clarifying", "not ask", "rather than ask", "instead of ask"].iter().any(|n| l.contains(n));
+    !negated && l.contains("question") && (l.contains("clarif") || l.contains("ask") || l.contains("follow-up") || l.contains("follow up"))
+}
+
+/// Prompt style with questions off: removes any line that invites clarifying questions (models
+/// sometimes add one anyway), and splits mixed lines at the sentence that does.
+pub fn strip_questions(prompt: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in prompt.lines() {
+        if !invites_questions(line) {
+            out.push(line.to_string());
+            continue;
+        }
+        // keep the sentences of the line that don't invite questions ("State your assumptions.")
+        let kept: Vec<&str> = line.split_inclusive(['.', '!', '?']).filter(|sn| !invites_questions(sn)).collect();
+        let k = kept.concat();
+        let k = k.trim();
+        let bare = k.trim_matches(|c: char| !c.is_alphanumeric());
+        if !bare.is_empty() && bare.split_whitespace().count() > 2 {
+            out.push(k.to_string());
+        }
+    }
+    let mut t = out.join("\n").trim_end().to_string();
+    if !t.to_lowercase().contains("without asking") {
+        t.push_str("\n\nProceed without asking clarifying questions: make reasonable assumptions and state them.");
+    }
+    t
+}
 
 /// "Edit" mode: text was selected when the shortcut was pressed, and the speech says what to do
 /// with it.
@@ -71,7 +127,7 @@ pub fn system_prompt(s: &Settings) -> String {
         return p;
     }
     if s.style == "prompt" {
-        let mut p = String::from(PROMPT_ENGINEER);
+        let mut p = PROMPT_ENGINEER.replace("{QUESTIONS}", if s.prompt_questions { QUESTIONS_ON } else { QUESTIONS_OFF });
         let vocab: Vec<&str> = s.dictionary.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).collect();
         if !vocab.is_empty() {
             p.push_str("Always spell these exactly as written: ");
@@ -285,6 +341,25 @@ pub fn provider_label(p: &str) -> &'static str {
     }
 }
 
+/// Claude Code `--model` for a Claude plan (the setting, or Haiku when it is empty).
+pub fn claude_model(s: &Settings) -> &str {
+    let m = s.claude_model.trim();
+    if m.is_empty() { "haiku" } else { m }
+}
+
+/// Codex `-m` override: none when the setting is empty (the user's Codex default is used).
+pub fn codex_model_args(s: &Settings) -> Vec<&str> {
+    let m = s.codex_model.trim();
+    if m.is_empty() { vec![] } else { vec!["-m", m] }
+}
+
+/// Model for the API providers: the setting for that provider, or its default when empty.
+pub fn api_model(s: &Settings) -> String {
+    let d = Settings::default();
+    let (m, dflt) = if s.provider == "anthropic" { (&s.anthropic_model, d.anthropic_model) } else { (&s.openai_model, d.openai_model) };
+    if m.trim().is_empty() { dflt } else { m.trim().to_string() }
+}
+
 pub enum Pending {
     Off,
     Cli {
@@ -386,7 +461,7 @@ impl Pending {
                 // dictations. Off, the same rewrite takes ~2 s. The env var and the setting each
                 // disable it; both are set in case one stops being honored.
                 c.env("MAX_THINKING_TOKENS", "0");
-                c.args(["-p", "--model", if s.claude_model.is_empty() { "haiku" } else { &s.claude_model }])
+                c.args(["-p", "--model", claude_model(s)])
                     .args(["--settings", r#"{"alwaysThinkingEnabled":false}"#])
                     .args(["--tools", "", "--strict-mcp-config", "--setting-sources", ""])
                     .args(["--no-session-persistence", "--disable-slash-commands", "--effort", "low"])
@@ -412,15 +487,13 @@ impl Pending {
                     .args(["--ignore-user-config", "--ignore-rules"])
                     .arg("-o")
                     .arg(&out);
-                if !s.codex_model.trim().is_empty() {
-                    c.args(["-m", s.codex_model.trim()]);
-                }
+                c.args(codex_model_args(s));
                 c.arg("-");
                 Self::spawn(c, Some(out), None, Some(system))
             }
             "anthropic" | "openai" => Ok(Pending::Api {
                 provider: s.provider.clone(),
-                model: if s.provider == "anthropic" { s.anthropic_model.clone() } else { s.openai_model.clone() },
+                model: api_model(s),
                 system,
             }),
             _ => Ok(Pending::Off),
@@ -753,6 +826,71 @@ mod tests {
         assert_eq!(trivial_for("I'm sorry.", "prompt").as_deref(), Some("I'm sorry."));
         assert_eq!(trivial_for("research the top articles on context engineering", "prompt"), None);
         assert_eq!(trivial_for("sounds good", "clean").as_deref(), Some("Sounds good"));
+    }
+
+    #[test]
+    fn no_questions_is_honoured() {
+        let mut s = Settings { style: "prompt".into(), ..Default::default() };
+        let on = system_prompt(&s);
+        assert!(on.contains("ask up to 3") && !on.contains("{QUESTIONS}"));
+        s.prompt_questions = false;
+        let off = system_prompt(&s);
+        assert!(!off.contains("ask up to 3") && off.contains("proceed without asking"), "{off}");
+        for t in ["Fix the login bug, no questions.", "write a plan and don't ask me any questions", "Do not ask questions, just ship it",
+            "summarize this. No clarifying questions please", "make reasonable choices without asking questions", "don't ask me anything"] {
+            assert!(forbids_questions(t), "{t}");
+        }
+        for t in ["answer my questions about Rust", "what questions should I ask in an interview", "fix the login bug"] {
+            assert!(!forbids_questions(t), "{t}");
+        }
+        // the regression: the generated prompt kept its question line although the speaker said no questions
+        let generated = "**Goal:** Fix it.\n\n**Constraints:**\n- Do not ask clarifying questions before acting.\n\nState your assumptions up front, or ask up to 3 clarifying questions only if something essential is missing and cannot be reasonably assumed.";
+        let fixed = strip_questions(generated);
+        assert!(!fixed.contains("ask up to 3"), "{fixed}");
+        assert!(fixed.contains("Do not ask clarifying questions before acting."), "negated lines stay: {fixed}");
+        assert!(fixed.contains("**Goal:** Fix it."));
+        assert!(fixed.ends_with("state them."));
+        let mixed = strip_questions("Flag any assumptions you make. If something essential is missing, ask up to 3 clarifying questions.");
+        assert!(mixed.starts_with("Flag any assumptions you make.") && !mixed.contains("ask up to 3"), "{mixed}");
+    }
+
+    #[test]
+    fn models_follow_settings() {
+        let mut s = Settings::default();
+        assert_eq!(claude_model(&s), "haiku");
+        s.claude_model = "sonnet".into();
+        assert_eq!(claude_model(&s), "sonnet");
+        s.claude_model = " ".into();
+        assert_eq!(claude_model(&s), "haiku");
+        assert!(codex_model_args(&s).is_empty());
+        s.codex_model = " gpt-5.5 ".into();
+        assert_eq!(codex_model_args(&s), vec!["-m", "gpt-5.5"]);
+        s.provider = "anthropic".into();
+        assert_eq!(api_model(&s), Settings::default().anthropic_model);
+        s.anthropic_model = "claude-sonnet-5".into();
+        assert_eq!(api_model(&s), "claude-sonnet-5");
+        s.provider = "openai".into();
+        s.openai_model = "".into();
+        assert_eq!(api_model(&s), Settings::default().openai_model);
+        s.openai_model = "gpt-5".into();
+        assert_eq!(api_model(&s), "gpt-5");
+        assert!(matches!(Pending::start(&s), Ok(Pending::Api { ref model, .. }) if model == "gpt-5"));
+        s.provider = "off".into();
+        assert!(Pending::start(&s).unwrap().is_off());
+    }
+
+    #[test]
+    fn custom_style_in_an_app_context() {
+        // a per-app "custom" style uses the user's custom prompt; without one it falls back
+        let mut s = Settings { style: "clean".into(), custom_prompt: "Write in haiku".into(), ..Default::default() };
+        s.context_styles.insert("chat".into(), "custom".into());
+        let slack = crate::apps::Frontmost { id: "com.tinyspeck.slackmacgap".into(), name: "Slack".into(), ..Default::default() };
+        s.style = crate::apps::style_for(&s, &slack);
+        assert_eq!(s.style, "custom");
+        assert!(system_prompt(&s).contains("Write in haiku"));
+        let mut s2 = Settings { style: "polished".into(), ..Default::default() };
+        s2.context_styles.insert("chat".into(), "custom".into());
+        assert_eq!(crate::apps::style_for(&s2, &slack), "polished");
     }
 
     #[test]

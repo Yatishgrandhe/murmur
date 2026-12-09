@@ -11,6 +11,12 @@ let startedAt = 0, timerEl = null, hideTimer = null, handsFree = false;
 let gen = 0;                                        // bumped on every render; stale timers check it and bail
 
 const setW = w => pill.style.setProperty('--w', w + 'px');
+// stop control: ends listening now (what was said is still written), or abandons transcribing/rewriting
+const STOP_BTN = '<button class="stop fade-in" id="stop" title="Stop (Esc cancels)" aria-label="Stop"><span></span></button>';
+function wireStop() {
+  const b = document.getElementById('stop');
+  if (b) b.onclick = e => { e.stopPropagation(); b.disabled = true; T?.core.invoke('stop_dictation').catch(() => {}); };
+}
 const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 // Width the pill needs for the row's current content. The row is temporarily sized to max-content so
@@ -53,17 +59,19 @@ function render(p) {
       if (fresh) startedAt = performance.now();
       handsFree = !!p.hands_free;
       // hands-free gets a small lock glyph next to the rec dot; the waves start after it (never underneath)
-      row.innerHTML = `<span class="rec"></span>${handsFree ? '<svg class="lock fade-in" viewBox="0 0 16 16" aria-label="Hands-free"><rect x="3.5" y="7" width="9" height="7" rx="2" fill="currentColor"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' : ''}<span class="timer" id="timer">0:00</span>`;
+      row.innerHTML = `<span class="rec"></span>${handsFree ? '<svg class="lock fade-in" viewBox="0 0 16 16" aria-label="Hands-free"><rect x="3.5" y="7" width="9" height="7" rx="2" fill="currentColor"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' : ''}<span class="timer" id="timer">0:00</span>${STOP_BTN}`;
       timerEl = document.getElementById('timer');
+      wireStop();
       canvas.style.opacity = 1;
       aura.className = 'aura on';
-      show(handsFree ? 248 : 232);
+      show(handsFree ? 280 : 264);
       break;
     }
     case 'transcribing':
       mode = 'think'; target = 0;
       canvas.style.opacity = .55;
-      row.innerHTML = `<span class="orb"></span><span class="label shimmer fade-in">Transcribing</span>`;
+      row.innerHTML = `<span class="orb"></span><span class="label shimmer fade-in">Transcribing</span>${STOP_BTN}`;
+      wireStop();
       aura.className = 'aura on';
       show(fitWidth());
       break;
@@ -73,7 +81,8 @@ function render(p) {
       const d = p.detail || '', kind = d.startsWith('prompt:') ? 'prompt' : d.startsWith('edit:') ? 'edit' : '';
       const who = kind ? d.slice(kind.length + 1) : (d || 'AI');
       const what = kind === 'prompt' ? 'Writing prompt' : kind === 'edit' ? 'Editing selection' : 'Polishing';
-      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${what}</span><span class="sub fade-in">with ${esc(who)}</span>`;
+      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${what}</span><span class="sub fade-in">with ${esc(who)}</span>${STOP_BTN}`;
+      wireStop();
       show(fitWidth());
       break;
     case 'done': {
@@ -141,7 +150,7 @@ function frame(now) {
   if (energy > .01) {
     const time = now / 1000;
     const left = mode === 'listen' ? (handsFree ? 54 : 30) * d : 0;   // leave room for the rec dot (+ lock)
-    const right = mode === 'listen' ? 52 * d : 0;          // and the timer
+    const right = mode === 'listen' ? 84 * d : 0;          // and the timer + stop button
     const span = W - left - right;
     const amp = (mode === 'think' ? .10 + .06 * Math.sin(time * 3) : .08 + level * .92) * energy;
     ctx.globalCompositeOperation = 'lighter';
