@@ -353,7 +353,10 @@ window.addEventListener('keydown', async e => {
 $('#resetShortcut').onclick = async () => { if (await save({ shortcut: st.defaultShortcut })) { paintShortcut(); toast('Shortcut reset'); } };
 $('#sounds').onchange = e => save({ sounds: e.target.checked });
 $('#restore').onchange = e => save({ restore_clipboard: e.target.checked });
-$('#wakeWord').onchange = async e => { if (await save({ wake_word: e.target.checked })) { $('#wakeRow').classList.toggle('hidden', !e.target.checked); toast(e.target.checked ? `Say "${st.settings.wake_phrase}" to start` : 'Wake word off'); } };
+$('#wakeWord').onchange = async e => {
+  // turning it on checks (and, if needed, asks for) the microphone first
+  if (e.target.checked && !(await enableWake())) { e.target.checked = false; return toast(WAKE_MIC_NOTE()); }
+  if (await save({ wake_word: e.target.checked })) { $('#wakeRow').classList.toggle('hidden', !e.target.checked); toast(e.target.checked ? `Say "${st.settings.wake_phrase}" to start` : 'Wake word off'); } };
 $('#promptQuestions').onchange = e => save({ prompt_questions: e.target.checked });
 $('#endPause').onchange = e => save({ end_pause_ms: +e.target.value });
 $('#wakePhrase').onchange = async e => {
@@ -526,6 +529,8 @@ function obNeeded({ welcome = true, tryIt = true } = {}) {
   if (welcome && !st.settings.onboarded && !st.history.length) steps.push('welcome');
   if (!perms?.all_granted) steps.push('perms');
   if (provState(st.settings.provider) !== 'ok') steps.push('ai');
+  // first run only: offer the wake word once the essentials are done (Windows needs its offline recognizer)
+  if (welcome && !st.settings.onboarded && !st.history.length && (isMac() || st.systemSpeech?.ready)) steps.push('wake');
   if (tryIt) steps.push('try');
   return steps;
 }
@@ -558,6 +563,25 @@ const PERM_ALL = () => isMac() ? [
   ['mic', 'Microphone', 'Settings › Privacy & security › Microphone: turn on "Let desktop apps access your microphone".'],
   ['speech', 'Online speech recognition', "Settings › Privacy & security › Speech. Windows' built-in dictation; audio is sent to Microsoft while you dictate."],
 ];
+// Turns the wake word on only if Murmur may use the microphone. The permission is asked for here,
+// when the user chooses the wake word, never before; a refusal leaves the wake word off.
+let wakeNote = '';
+async function enableWake() {
+  const good = v => v === 'granted' || v === 'unknown';
+  let p = perms || await invoke('permissions');
+  if (!good(p?.mic)) {
+    // not asked yet: macOS shows its prompt and this waits for the answer; denied: opens Privacy settings
+    p = await invoke('request_permission', { which: 'mic' });
+    perms = { ...(perms || {}), ...p };
+    renderPerm();
+  }
+  if (!good(p?.mic)) return false;
+  return !!(await save({ wake_word: true }));
+}
+const WAKE_MIC_NOTE = () => isMac()
+  ? 'Murmur can\'t use the microphone, so the wake word stays off. Turn Murmur on in System Settings › Privacy & Security › Microphone (it just opened), then choose it again.'
+  : 'Murmur can\'t use the microphone, so the wake word stays off. In Settings › Privacy & security › Microphone, turn on "Let desktop apps access your microphone" (it just opened), then choose it again.';
+
 function renderOb() {
   const ob = $('#onboard'); if (ob.classList.contains('hidden')) return;
   const step = obPlan[obStep] || 'try';
@@ -594,6 +618,27 @@ function renderOb() {
       try { perms = await invoke('reset_accessibility'); toast('Now allow Murmur in the window macOS shows'); } catch (e) { toast(String(e)); }
       renderOb();
     };
+  } else if (step === 'wake') {
+    const on = !!st.settings.wake_word, phrase = esc(st.settings.wake_phrase || 'Hey Murmur');
+    b.innerHTML = `<h1>Wake word</h1>
+      <p>Say “${phrase}” to start dictating without touching the keyboard, the way you'd say “Hey Siri”. Say it alone and then talk, or all at once: “${phrase}, tell John I'm running late.”</p>
+      <div class="ob-opts">
+        <div class="ob-opt ${on ? 'on' : ''}" data-wake="on"><div><b>Turn it on</b><span>Start a dictation by voice, any time</span></div><span class="st ${on ? 'ok' : ''}">${on ? 'On' : ''}</span></div>
+        <div class="ob-opt ${on ? '' : 'on'}" data-wake="off"><div><b>Not now</b><span>Use the shortcut. You can turn it on later in Settings › Shortcut.</span></div></div>
+      </div>
+      <p class="ob-note">About the microphone: while the wake word is on, the microphone stays on and Murmur listens on this computer only. Each burst of speech is checked for the phrase ${isMac() ? 'by the speech model built into Murmur' : "by Windows' offline speech recognizer"} and then discarded: nothing is recorded, saved or sent anywhere until you say it. ${isMac() ? 'macOS shows the orange microphone dot' : 'Windows shows the microphone icon in the taskbar'} while it listens. With the wake word off, the microphone is used only while you hold the shortcut.</p>
+      ${wakeNote ? `<p class="ob-note warn" id="wakeNote">${esc(wakeNote)}</p>` : ''}
+      ${next('Continue')}`;
+    $$('[data-wake]', b).forEach(o => o.onclick = async () => {
+      wakeNote = '';
+      if (o.dataset.wake === 'on') {
+        if (await enableWake()) toast(`Say "${st.settings.wake_phrase || 'Hey Murmur'}" to start`);
+        else wakeNote = WAKE_MIC_NOTE();
+      } else {
+        await save({ wake_word: false });
+      }
+      renderOb(); renderAll();
+    });
   } else if (step === 'ai') {
     const sel = st.settings.provider, s = ps?.[sel];
     const opt = (id, extra) => { const p = PROV[id], st2 = provState(id); return `<div class="ob-opt ${sel === id ? 'on' : ''}" data-p="${id}"><div class="logo" style="background:${p.color}">${ICON[p.icon]}</div><div><b>${p.name}</b><span>${extra}</span></div><span class="st ${st2 === 'ok' && id !== 'off' ? 'ok' : ''}">${id === 'off' ? 'No AI' : st2 === 'ok' ? 'Connected' : verifying[id] ? 'Checking…' : ps?.[id]?.logged_in ? 'Verify' : ps?.[id]?.installed ? 'Sign in' : 'Set up'}</span></div>`; };

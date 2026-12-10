@@ -11,7 +11,7 @@ const open = [];
 afterEach(() => { while (open.length) open.pop().close(); });
 
 /** Boots the settings window. `state` overrides what the backend reports. */
-async function boot({ settings = {}, history = [], perms, provider } = {}) {
+async function boot({ settings = {}, history = [], perms, provider, micAnswer = 'granted' } = {}) {
   const calls = [];
   const handlers = {};
   const errors = [];
@@ -29,7 +29,9 @@ async function boot({ settings = {}, history = [], perms, provider } = {}) {
       update: { state: 'current' }, contexts: [],
     }),
     permissions: () => perms ?? { mic: 'granted', speech: 'granted', accessibility: 'granted', all_granted: true, not_installed: false },
-    request_permission: () => ({ mic: 'granted', speech: 'granted', accessibility: 'granted', all_granted: true, not_installed: false }),
+    request_permission: ({ which } = {}) => which === 'mic'
+      ? { ...(perms ?? {}), mic: micAnswer, speech: 'granted', accessibility: perms?.accessibility ?? 'granted', all_granted: micAnswer === 'granted', not_installed: false }
+      : { mic: 'granted', speech: 'granted', accessibility: 'granted', all_granted: true, not_installed: false },
     provider_status: () => provider ?? {
       verified: { claude: true }, claude: { installed: true, logged_in: true, detail: 'ok' }, codex: { installed: false, logged_in: false, detail: '' },
       anthropicKey: false, openaiKey: false, accessibility: true,
@@ -69,6 +71,10 @@ test('a fresh install walks through setup and finishes', async () => {
   assert.equal($('#obBody h1').textContent, 'Meet Murmur');
 
   $('#obNext').click(); await tick(20);
+  assert.equal($('#obBody h1').textContent, 'Wake word');
+  assert.equal(ui.saved().wake_word, false, 'the wake word is off unless the user turns it on');
+
+  $('#obNext').click(); await tick(20);
   assert.equal($('#obBody h1').textContent, 'Give it a try');
 
   // the first dictation lands while setup is on "Give it a try"
@@ -90,11 +96,11 @@ test('setup asks for missing permissions and an AI connection, in order', async 
   });
   const { $, tick, errors } = ui;
   const titles = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 5; i++) {
     titles.push($('#obBody h1').textContent);
     $('#obNext').click(); await tick(20);
   }
-  assert.deepEqual(titles, ['Meet Murmur', 'A few permissions', 'Connect your AI', 'Give it a try']);
+  assert.deepEqual(titles, ['Meet Murmur', 'A few permissions', 'Connect your AI', 'Wake word', 'Give it a try']);
   assert.ok($('#onboard').classList.contains('hidden'));
   assert.deepEqual(errors, []);
 });
@@ -112,4 +118,66 @@ test('a reinstall with everything still set up skips setup', async () => {
   const ui = await boot({ history: [{ ts: Date.now(), raw: 'a', text: 'A', provider: 'claude', seconds: 1, ms: 300 }] });
   assert.ok(ui.$('#onboard').classList.contains('hidden'));
   assert.equal(ui.saved().onboarded, true);
+});
+
+async function toWakeStep(ui) {
+  ui.$('#obNext').click(); await ui.tick(20);
+  assert.equal(ui.$('#obBody h1').textContent, 'Wake word');
+}
+
+test('setup offers the wake word with a clear on/off choice and says how the mic is used', async () => {
+  const ui = await boot();
+  await toWakeStep(ui);
+  const { $, tick, errors } = ui;
+  const text = $('#obBody').textContent;
+  assert.match(text, /Hey Murmur/);
+  assert.match(text, /microphone stays on/);
+  assert.match(text, /nothing is recorded, saved or sent anywhere/);
+  assert.ok($('[data-wake="on"]') && $('[data-wake="off"]'), 'both choices are shown');
+  assert.ok($('[data-wake="off"]').classList.contains('on'), 'off is the default');
+
+  $('[data-wake="on"]').click(); await tick(20);
+  assert.equal(ui.saved().wake_word, true);
+  assert.ok($('[data-wake="on"]').classList.contains('on'));
+  $('[data-wake="off"]').click(); await tick(20);
+  assert.equal(ui.saved().wake_word, false, 'Not now turns it back off');
+  assert.deepEqual(errors, []);
+});
+
+test('the wake word asks for the microphone only when chosen, and stays off if refused', async () => {
+  const perms = { mic: 'not_asked', speech: 'granted', accessibility: 'granted', all_granted: false, not_installed: false };
+  // granted at the prompt
+  let ui = await boot({ perms, micAnswer: 'granted', settings: {} });
+  // the permissions step comes first; skip it without asking for anything
+  ui.$('#obNext').click(); await ui.tick(20);
+  assert.equal(ui.$('#obBody h1').textContent, 'A few permissions');
+  assert.ok(!ui.calls.some(([c, a]) => c === 'request_permission' && a?.which === 'mic'), 'nothing is requested before the user asks');
+  await toWakeStep(ui);
+  ui.$('[data-wake="on"]').click(); await ui.tick(20);
+  assert.ok(ui.calls.some(([c, a]) => c === 'request_permission' && a?.which === 'mic'), 'choosing the wake word asks for the mic');
+  assert.equal(ui.saved().wake_word, true);
+
+  // refused at the prompt: stays off, and the step explains what to do
+  ui = await boot({ perms, micAnswer: 'denied' });
+  ui.$('#obNext').click(); await ui.tick(20);
+  await toWakeStep(ui);
+  ui.$('[data-wake="on"]').click(); await ui.tick(20);
+  assert.equal(ui.saved().wake_word, false, 'no microphone, no wake word');
+  assert.match(ui.$('#wakeNote').textContent, /Privacy & Security › Microphone/);
+  ui.$('#obNext').click(); await ui.tick(20);
+  assert.equal(ui.$('#obBody h1').textContent, 'Give it a try', 'setup carries on');
+  assert.deepEqual(ui.errors, []);
+});
+
+test('the settings toggle also checks the microphone before turning the wake word on', async () => {
+  const ui = await boot({
+    settings: { onboarded: true }, history: [{ ts: Date.now(), raw: 'a', text: 'A', provider: 'claude', seconds: 1, ms: 300 }],
+    perms: { mic: 'denied', speech: 'granted', accessibility: 'granted', all_granted: false, not_installed: false }, micAnswer: 'denied',
+  });
+  const box = ui.$('#wakeWord');
+  box.checked = true; box.dispatchEvent(new ui.w.Event('change')); await ui.tick(20);
+  assert.equal(box.checked, false, 'the switch flips back');
+  assert.equal(ui.saved().wake_word, false);
+  assert.ok(ui.calls.some(([c, a]) => c === 'request_permission' && a?.which === 'mic'), 'it points the user to the microphone setting');
+  assert.deepEqual(ui.errors, []);
 });

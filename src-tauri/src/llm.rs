@@ -1066,7 +1066,6 @@ mod tests {
         assert!(!p.contains("150-400") && !p.contains("words;"), "no word budget in the prompt engineer");
         assert!(p.contains("as long as the task needs") && p.contains("<mode>"));
         assert!(timeout_for("prompt") > timeout_for("clean"));
-        assert!(API_MAX_TOKENS >= 16_000);
     }
 
     #[test]

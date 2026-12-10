@@ -169,8 +169,23 @@ it. With no AI connected, Murmur still works and pastes the raw transcript.
 | **Tap** the shortcut once | Hands-free: talk, then just stop. Murmur finishes about 1 s after you stop (0.7 s at most in chat apps and after "Hey Murmur"; adjustable in **Shortcut → Stop after a pause of**), or tap again |
 | Click **■** on the pill | Stop now: while listening, finish at once and write what you said; while transcribing or polishing, drop the result (nothing is pasted). Also in the menu bar as **Stop Dictation** |
 | **Esc** | Cancel (while listening), or drop the result (while transcribing or polishing) |
-| Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**) |
+| Say "Hey Murmur" (wake word on) | Starts a hands-free dictation, like the tap. Or say it all at once: "Hey Murmur, tell John I'm running late" |
+| Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**). Talking *about* questions ("if I say no questions…") doesn't count |
 | Say "new paragraph", "new line", "comma", "question mark"… | Formatting, typed for you |
+
+**Wake word.** Setup offers it on first run (off unless you turn it on), and it's under **Shortcut → Wake word**
+afterwards. Turning it on asks for the microphone only then, if Murmur doesn't have it yet; if you refuse, it stays off
+and tells you where to allow it. While on, the microphone stays on (macOS shows the orange dot) and listening happens
+on your computer only: a loudness check splits the sound into bursts of speech, and only those bursts go through the
+bundled speech model, one pass each (about 0.1 s on Apple Silicon), checked for the phrase and then discarded. Nothing
+is recorded, saved or sent until you say the phrase. Turned off, the microphone closes. On Windows, Windows' offline
+phrase recognizer does the listening.
+
+**Prompt Mode** turns what you say into a full prompt for an AI assistant. It has no length limit: the prompt is as long
+as the request needs, and a reply that stops at the model's output limit is continued automatically (API providers) or
+logged (Claude Code / Codex). Each dictation is classified (coding, writing, research, analysis, planning or general)
+and the prompt is shaped for it: a coding prompt asks for diffs and how to test them, a research prompt for sources and
+citations, and so on.
 
 A floating pill at the bottom of the screen shows live waves while you talk, then *Transcribing → Polishing → ✓*.
 Murmur lives in the menu bar (or the Windows system tray). From there you can open settings, start dictation, or quit.

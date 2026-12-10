@@ -615,15 +615,13 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
             }
             for clip in seg.push(chunk) {
                 // only the wake check runs here: nothing is logged or sent unless it matches
-                let heard = if local_wake {
-                    local_stt::transcribe(&clip, std::slice::from_ref(&s.wake_phrase))
-                } else {
-                    stt::transcribe_private(&clip, &s.language, std::slice::from_ref(&s.wake_phrase))
-                };
-                let Ok(text) = heard else { continue };
-                let hit = wake::match_wake(&text, &s.wake_phrase);
-                // diagnostics without content: clip length and whether it matched, never the words
-                report("wake_clip", serde_json::json!({"seconds": clip.len() as f32 / 16_000.0, "matched": hit.is_some()}));
+                let vocab = std::slice::from_ref(&s.wake_phrase);
+                let t0 = Instant::now();
+                // one decoding pass per speech burst (no retries): bounded cost for room noise and TV
+                let heard = if local_wake { local_stt::transcribe_wake(&clip, vocab) } else { stt::transcribe_private(&clip, &s.language, vocab) };
+                let hit = heard.ok().and_then(|t| wake::match_wake(&t, &s.wake_phrase));
+                // diagnostics without content: clip length, cost and whether it matched, never the words
+                report("wake_clip", serde_json::json!({"seconds": clip.len() as f32 / 16_000.0, "matched": hit.is_some(), "ms": t0.elapsed().as_millis() as u64}));
                 if let Some(rest) = hit {
                     report("wake_hit", serde_json::json!({"with_command": !rest.is_empty()}));
                     // the rewrite can take seconds: run it off the mic thread so the stream keeps draining

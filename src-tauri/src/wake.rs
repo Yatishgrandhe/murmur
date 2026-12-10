@@ -345,4 +345,63 @@ mod tests {
         assert_eq!(clips.len(), 1, "got {} clips: room noise was taken for speech", clips.len());
         assert!(clips[0].len() < RATE * 2 + PRE_ROLL, "clip of {} s", clips[0].len() as f32 / RATE as f32);
     }
+
+    /// Wake-word bench on real audio: `MURMUR_WAKE_SET=set.json cargo test --release --lib wake_bench
+    /// -- --ignored --nocapture`. Compares the dictation decoding settings with the wake check's
+    /// single pass: hits, false wakes, and model time per clip.
+    #[test]
+    #[ignore]
+    fn wake_bench() {
+        let Ok(set) = std::env::var("MURMUR_WAKE_SET") else { return };
+        crate::local_stt::init(None);
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(set).unwrap()).unwrap();
+        let vocab = vec!["Hey Murmur".to_string()];
+        let mut acc = [[0u32; 4]; 2]; // per variant: hits, false wakes, ms on wake clips, ms on other clips
+        for it in &items {
+            let mut r = hound::WavReader::open(it["wav"].as_str().unwrap()).unwrap();
+            let x: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+            let wake = it["wake"].as_bool().unwrap();
+            for (i, f) in [crate::local_stt::transcribe as fn(&[f32], &[String]) -> Result<String, String>, crate::local_stt::transcribe_wake].iter().enumerate() {
+                let t = std::time::Instant::now();
+                let hit = f(&x, &vocab).ok().and_then(|t| match_wake(&t, "Hey Murmur")).is_some();
+                let ms = t.elapsed().as_millis() as u32;
+                let a = &mut acc[i];
+                if wake { a[0] += hit as u32; a[2] += ms } else { a[1] += hit as u32; a[3] += ms }
+            }
+        }
+        let np = items.iter().filter(|i| i["wake"] == true).count().max(1) as u32;
+        let nn = items.iter().filter(|i| i["wake"] == false).count().max(1) as u32;
+        for (name, a) in [("dictation settings", acc[0]), ("wake single pass  ", acc[1])] {
+            println!("WAKE {name} hits {}/{np}  false wakes {}/{nn}  avg ms: wake clips {} other clips {}", a[0], a[1], a[2] / np, a[3] / nn);
+        }
+        crate::local_stt::shutdown();
+    }
+
+    /// Streams recordings through the live chain (segmenter -> wake check -> phrase match) in
+    /// 100 ms chunks like the microphone delivers them:
+    /// `MURMUR_WAKE_WAVS=a.wav,b.wav cargo test --release --lib wake_pipeline -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn wake_pipeline() {
+        let Ok(list) = std::env::var("MURMUR_WAKE_WAVS") else { return };
+        crate::local_stt::init(None);
+        let vocab = vec!["Hey Murmur".to_string()];
+        for wav in list.split(',') {
+            let mut r = hound::WavReader::open(wav).unwrap();
+            let mut x: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+            // a second of quiet room before and after, as the stream would have
+            let room = vec![0.002f32; RATE];
+            x = [room.clone(), x, room.clone(), room].concat();
+            let mut seg = Segmenter::new();
+            let mut hits = Vec::new();
+            for chunk in x.chunks(RATE / 10) {
+                for clip in seg.push(chunk) {
+                    let heard = crate::local_stt::transcribe_wake(&clip, &vocab).unwrap_or_default();
+                    hits.push((clip.len() as f32 / RATE as f32, match_wake(&heard, "Hey Murmur")));
+                }
+            }
+            println!("PIPE {wav}: clips {:?}", hits);
+        }
+        crate::local_stt::shutdown();
+    }
 }

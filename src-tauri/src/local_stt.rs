@@ -235,6 +235,16 @@ pub fn transcribe(audio: &[f32], vocab: &[String]) -> Result<String, String> {
     transcribe_with(audio, vocab, &Tuning::default())
 }
 
+/// Wake-word check of one speech clip: a single decoding pass (no temperature-fallback retries,
+/// which can re-run decoding up to five times on noisy room speech) and a tight word cap. Measured
+/// on 72 clips (21 wake phrases + 15 other sentences, clean and with noise): same hits as the
+/// dictation settings (37/42, no false wakes), 92 ms instead of 105 ms per non-wake clip, and a
+/// bounded worst case. Not for dictation: there the retries are what stop repetition loops.
+pub fn transcribe_wake(audio: &[f32], vocab: &[String]) -> Result<String, String> {
+    let one_pass = Tuning { temperature_inc: 0.0, max_tok_per_s: 4.0, ..Tuning::default() };
+    transcribe_with(audio, vocab, &one_pass)
+}
+
 pub fn transcribe_with(audio: &[f32], vocab: &[String], tune: &Tuning) -> Result<String, String> {
     let Some(t) = vad::trim_silence(audio) else { return Ok(String::new()) };
     load()?;
