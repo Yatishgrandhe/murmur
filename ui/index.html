@@ -18,7 +18,7 @@
       <div class="drag" data-tauri-drag-region></div>
       <div class="brand" data-tauri-drag-region>
         <img src="logo.png" alt="" />
-        <div><b>Murmur</b><span id="ver">v0.4</span></div>
+        <div><b>Murmur</b><button class="ver-chip" id="ver" title="Check for updates">v0.4</button></div>
       </div>
       <nav id="nav">
         <a data-s="home" class="on"><i data-i="home"></i>Home</a>
@@ -112,10 +112,14 @@
           <div class="row-btns"><button class="btn ghost" id="resetShortcut">Reset to default</button></div>
           <p class="err hidden" id="shortcutErr"></p>
         </div>
+        <div class="card updates" id="updatesCard">
+          <div class="pd"><div class="grow"><b>Updates</b><p id="updStatus">Murmur is up to date</p></div><button class="btn primary" id="updAction">Check for Updates</button></div>
+          <div class="upd-bar hidden" id="updBar"><i id="updFill"></i></div>
+          <label class="tog"><div><b>Update automatically</b><span>Checks every hour, downloads new versions in the background and installs them by itself when you’re not dictating. Your permissions and settings stay.</span></div><input type="checkbox" id="autoUpdate"><i></i></label>
+        </div>
         <div class="card toggles">
           <label class="tog"><div><b>Sounds</b><span>Soft chimes when Murmur starts and stops listening</span></div><input type="checkbox" id="sounds"><i></i></label>
           <label class="tog"><div><b>Restore my old clipboard</b><span>Off: your dictation stays on the clipboard, so you can paste it again. On: put back what you'd copied before.</span></div><input type="checkbox" id="restore"><i></i></label>
-          <label class="tog"><div><b>Update automatically</b><span>Checks GitHub every hour, downloads new versions in the background and installs them by itself when you’re not dictating. Your permissions and settings stay. <a class="link" id="checkUpd">Check now</a></span></div><input type="checkbox" id="autoUpdate"><i></i></label>
           <label class="tog"><div><b>Open at login</b><span data-win="Murmur waits quietly in the system tray">Murmur waits quietly in the menu bar</span></div><input type="checkbox" id="autostart"><i></i></label>
         </div>
         <div class="card toggles">

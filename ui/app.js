@@ -289,15 +289,49 @@ function renderUpdate() {
     : `${u.progress ?? 0}%` + (auto ? ' · it installs by itself when you’re not using Murmur.' : '');
   $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
 }
+
+// The Updates card (Shortcut page) and the version chip in the sidebar: always visible, one
+// button that does the next thing (check, or restart into a downloaded update).
+function renderUpdateControls() {
+  const u = st.update || {}, v = st.version || '';
+  const btn = $('#updAction'), status = $('#updStatus'), chip = $('#ver');
+  const pct = Math.max(0, Math.min(100, u.progress ?? 0));
+  $('#updBar').classList.toggle('hidden', u.state !== 'downloading');
+  $('#updFill').style.width = pct + '%';
+  btn.disabled = u.state === 'checking' || u.state === 'downloading';
+  btn.textContent = u.state === 'ready' ? 'Restart to Update' : u.state === 'checking' ? 'Checking…' : u.state === 'downloading' ? `Downloading ${pct}%` : 'Check for Updates';
+  status.textContent = u.state === 'ready' ? `Murmur ${u.version} is downloaded and ready. You have ${v}.`
+    : u.state === 'downloading' ? `Downloading Murmur ${u.version}…`
+    : u.state === 'checking' ? 'Looking for a new version…'
+    : u.state === 'error' ? `Couldn't check: ${u.error || 'unknown error'}. You have ${v}.`
+    : `You have Murmur ${v}, the latest version.`;
+  status.classList.toggle('err', u.state === 'error');
+  chip.textContent = u.state === 'ready' ? `Update to ${u.version}` : u.state === 'downloading' ? `Updating… ${pct}%` : 'v' + v;
+  chip.classList.toggle('ready', u.state === 'ready');
+  chip.title = u.state === 'ready' ? 'Restart Murmur into the new version' : 'Check for updates';
+}
+async function updateAction() {
+  const u = st.update || {};
+  if (u.state === 'ready') {
+    try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); }
+    return;
+  }
+  if (u.state === 'downloading' || u.state === 'checking') return;
+  st.update = { ...u, state: 'checking' }; renderUpdateControls();
+  try { st.update = (await invoke('check_update')) || { state: 'current' }; } catch (e) { st.update = { state: 'error', error: String(e) }; }
+  renderUpdate(); renderUpdateControls();
+  const n = st.update;
+  toast(n.state === 'current' ? `You're on the latest version (${st.version})` : n.state === 'ready' ? `Murmur ${n.version} is ready: press Restart to Update` : n.state === 'error' ? (n.error || 'Update check failed') : 'Downloading the update…');
+}
 $('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };
 $('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.checked })) renderUpdate(); };
-$('#checkUpd').onclick = async e => {
-  e.preventDefault(); toast('Checking for updates…');
-  st.update = await invoke('check_update'); renderUpdate();
-  const u = st.update;
-  toast(u.state === 'current' ? `You're on the latest version (${st.version})` : u.state === 'ready' ? `Murmur ${u.version} is ready to install` : u.state === 'error' ? (u.error || 'Update check failed') : 'Downloading update…');
+$('#updAction').onclick = updateAction;
+// the sidebar chip: installs a ready update, otherwise opens the Updates card and checks
+$('#ver').onclick = () => {
+  if ((st.update || {}).state !== 'ready') go('shortcut');
+  updateAction();
 };
-listen('update', u => { st.update = u; renderUpdate(); });
+listen('update', u => { st.update = u; renderUpdate(); renderUpdateControls(); });
 
 function renderStyle() {
   $$('#styles button').forEach(b => b.classList.toggle('on', b.dataset.v === st.settings.style));
@@ -718,7 +752,7 @@ function dismissSplash() {
   if (st.vibrancy) document.documentElement.classList.add('vibrant');
   if (st.platform === 'windows') document.documentElement.classList.add('win');
   paintPlatform();
-  $('#ver').textContent = 'v' + st.version;
+  renderUpdateControls();
   paintIcons();
   renderAll();
   dismissSplash();
