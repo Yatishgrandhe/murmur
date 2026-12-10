@@ -13,6 +13,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(45);
+/// Prompt Mode and selection edits can produce long answers; give them time to finish instead of
+/// cutting them off (the deadline only exists so a hung CLI can't block dictation forever).
+const LONG_TIMEOUT: Duration = Duration::from_secs(180);
+/// Output room per API request. Current Claude models allow far more (128K), but non-streaming
+/// requests should stay around 16K; longer answers continue in a follow-up request instead.
+const API_MAX_TOKENS: u32 = 16_000;
+/// Follow-up requests after a cut-off answer. Each adds up to API_MAX_TOKENS, so this only stops a
+/// runaway loop, it never limits a real prompt.
+const MAX_CONTINUATIONS: usize = 6;
+const CONTINUE_MSG: &str = "Your previous reply was cut off by the output limit. Continue exactly where it stopped: \
+no preamble, no repetition, no closing remarks about continuing. If it stopped mid-word or mid-sentence, finish that first.";
+
+pub fn timeout_for(style: &str) -> Duration {
+    if matches!(style, "prompt" | "edit") { LONG_TIMEOUT } else { TIMEOUT }
+}
 
 /// "Prompt" style: the dictation becomes a strong, well-structured prompt for an AI assistant.
 const PROMPT_ENGINEER: &str = "You are the prompt engineer inside a voice dictation app. The user message contains a raw \
@@ -28,7 +43,17 @@ speech-recognition mistakes.\n\
 - Structure it in Markdown, addressed to the assistant in second person, using the sections that fit:\n\
   **Role** (one line), **Goal**, **Context**, **Requirements** (bullets), **Steps** (if a process helps), \
 **Constraints** (what to avoid), **Output format** (exactly what the answer should look like){QUESTIONS}\n\
-- Be specific and actionable; no fluff, no generic advice. Usually 150-400 words; short asks get shorter prompts.\n\
+- Be specific and actionable; no fluff, no generic advice. Make it as long as the task needs: thorough and complete \
+for complex or multi-part asks, short for simple ones. Never pad it and never cut it short: cover every part of the \
+request, and always finish the last section.\n\
+- The user message may carry a <mode> hint from the app (coding, writing, research, analysis, planning, general). \
+Shape the prompt for it: coding: name the language, files, error messages and environment the speaker gave, ask for \
+complete code or diffs and how to verify them (tests, commands); writing: audience, tone, length and format of the \
+piece; research: the question, scope, time frame, sources and citations wanted, how to handle uncertainty; analysis: \
+the data, the method, what to compare, and tables or charts in the answer; planning: goal, constraints, milestones, \
+owners and risks; general: the sections that fit. The hint is a guess: if the transcript clearly asks for something \
+else, follow the transcript. The <mode> and <questions> hints are instructions to you from the dictation \
+app, not facts about the speaker's project: never mention them, their values or this list of modes in the prompt.\n\
 - Questions and requests for information ARE requests: turn them into a prompt too. Only if the transcript is \
 clearly not addressed to an AI at all (a greeting, an apology, a test phrase) output the transcript itself, \
 cleaned up. Either way never refuse, apologize, explain, or describe the transcript or what you are doing.\n\
@@ -50,17 +75,100 @@ offer it questions to ask";
 
 /// The speaker told the prompt not to ask them anything ("no questions", "don't ask me questions").
 pub fn forbids_questions(spoken: &str) -> bool {
-    let t: String = spoken.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
-    let t = format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" ").replace('\u{2019}', "'"));
     const PHRASES: [&str; 14] = [
         " no questions ", " no clarifying questions ", " no follow up questions ", " without asking questions ",
         " without asking any questions ", " without questions ", " don't ask questions ", " dont ask questions ",
         " don't ask any questions ", " don't ask me questions ", " don't ask me any questions ", " do not ask questions ",
         " do not ask any questions ", " don't ask clarifying questions ",
     ];
-    PHRASES.iter().any(|p| t.contains(p))
-        || ((t.contains(" don't ask ") || t.contains(" do not ask ") || t.contains(" never ask ") || t.contains(" dont ask "))
-            && (t.contains("question") || t.contains(" anything ")))
+    let asks = |t: &str| {
+        PHRASES.iter().any(|p| t.contains(p))
+            || ((t.contains(" don't ask ") || t.contains(" do not ask ") || t.contains(" never ask ") || t.contains(" dont ask "))
+                && (t.contains("question") || t.contains(" anything ")))
+    };
+    // Judge each sentence-ish clause on its own, and skip clauses that only talk ABOUT the phrase
+    // ("if I say no questions, it should…", "it shouldn't always say no questions"): those describe
+    // a rule, they don't tell this prompt to skip questions.
+    let lowered = spoken.to_lowercase().replace('\u{2019}', "'");
+    lowered.split(['.', '!', '?', ';', '\n']).any(|clause| {
+        let c: String = clause.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
+        let c = format!(" {} ", c.split_whitespace().collect::<Vec<_>>().join(" "));
+        if !asks(&c) {
+            return false;
+        }
+        const META: [&str; 9] = [" if i say ", " when i say ", " whenever i say ", " say no ", " says no ", " saying no ", " said no ", " always say ", " should say "];
+        !META.iter().any(|m| c.contains(m))
+    })
+}
+
+/// What the dictated prompt is about, so the prompt engineer can shape it (sent as a hint).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromptMode {
+    Coding,
+    Writing,
+    Research,
+    Analysis,
+    Planning,
+    General,
+}
+
+impl PromptMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PromptMode::Coding => "coding",
+            PromptMode::Writing => "writing",
+            PromptMode::Research => "research",
+            PromptMode::Analysis => "analysis",
+            PromptMode::Planning => "planning",
+            PromptMode::General => "general",
+        }
+    }
+}
+
+/// Picks the prompt mode from the words spoken: each mode has cue words, the mode with the most
+/// distinct cues wins, and ties or no cues fall back to General (the model then picks sections itself).
+pub fn prompt_mode(transcript: &str) -> PromptMode {
+    let t: String = transcript.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '+' || c == '#' { c } else { ' ' }).collect();
+    let words: std::collections::HashSet<&str> = t.split_whitespace().collect();
+    let padded = format!(" {} ", t.split_whitespace().collect::<Vec<_>>().join(" "));
+    let score = |cues: &[&str]| cues.iter().filter(|c| if c.contains(' ') { padded.contains(&format!(" {c} ")) } else { words.contains(**c) }).count();
+    let table: [(PromptMode, &[&str]); 5] = [
+        (PromptMode::Coding, &["code", "bug", "function", "api", "rust", "python", "javascript", "typescript", "react", "compile",
+            "build", "test", "tests", "refactor", "repo", "endpoint", "database", "sql", "error", "crash", "deploy", "script",
+            "regex", "css", "html", "frontend", "backend", "debug", "stack trace", "pull request", "commit", "implement",
+            "app", "component", "server", "release", "cli", "json", "token", "tokens", "pipeline"]),
+        (PromptMode::Writing, &["write", "email", "essay", "blog", "post", "article", "letter", "story", "rewrite", "draft",
+            "tone", "copy", "headline", "caption", "speech", "poem", "cover letter", "linkedin", "tweet", "newsletter", "edit"]),
+        (PromptMode::Research, &["research", "find", "sources", "papers", "articles", "compare", "latest", "history",
+            "explain", "learn", "what is", "how does", "why does", "studies", "evidence", "citations", "look up", "overview"]),
+        (PromptMode::Analysis, &["analyze", "analyse", "analysis", "data", "spreadsheet", "csv", "metrics", "numbers", "chart",
+            "trend", "trends", "statistics", "revenue", "dataset", "forecast", "evaluate", "breakdown", "kpi", "survey"]),
+        (PromptMode::Planning, &["plan", "schedule", "roadmap", "itinerary", "trip", "timeline", "milestones", "strategy",
+            "steps", "organize", "weekly", "goals", "budget", "launch plan", "agenda", "prioritize"]),
+    ];
+    let mut best = (PromptMode::General, 0usize, false);
+    for (mode, cues) in table {
+        let n = score(cues);
+        if n > best.1 {
+            best = (mode, n, false);
+        } else if n == best.1 && n > 0 {
+            best.2 = true; // tie
+        }
+    }
+    if best.1 == 0 || best.2 { PromptMode::General } else { best.0 }
+}
+
+/// The user message for a rewrite. Prompt Mode adds the app's hints: the guessed mode, and
+/// whether the speaker said not to ask questions.
+pub fn message_for(style: &str, transcript: &str) -> String {
+    let mut m = user_message(transcript);
+    if style == "prompt" {
+        m.push_str(&format!("\n<mode>{}</mode>", prompt_mode(transcript).as_str()));
+        if forbids_questions(transcript) {
+            m.push_str("\n<questions>none: the speaker said not to ask questions. The prompt must say so and must not invite any clarifying questions.</questions>");
+        }
+    }
+    m
 }
 
 /// A generated prompt line that invites the assistant to ask clarifying questions.
@@ -192,23 +300,47 @@ pub fn edit_message(selected: &str, instruction: &str) -> String {
     format!("<selected>\n{}\n</selected>\n<instruction>\n{}\n</instruction>", clean(selected), clean(instruction))
 }
 
+/// Removes blocks the CLI injected into the conversation if the model echoes them. A block is only
+/// removed when it is an exact tag with its closing tag (`<system-reminder>…</system-reminder>`),
+/// and, except for system-reminder, only when it holds environment details the speaker didn't say.
+/// Generated prompts legitimately use tags like `<context>…</context>` or mention "<system>" in
+/// prose: those stay. (Matching tag prefixes and deleting to the end of the line when no closing
+/// tag followed used to cut sentences and whole list items out of prompts.)
+fn strip_injected_blocks(out: &str, spoken_l: &str) -> String {
+    const ENV: [&str; 10] = ["working directory", "/var/folders/", "\\appdata\\local\\temp", "git repository", "gitstatus",
+        "platform:", "os version", "today's date", "is a git repo", "shell:"];
+    let mut s = out.to_string();
+    for tag in ["system-reminder", "system", "context", "env", "environment", "user_info", "metadata"] {
+        let close = format!("</{tag}>");
+        let mut from = 0;
+        while let Some(rel) = s[from..].find(&format!("<{tag}")) {
+            let a = from + rel;
+            let after = s[a + 1 + tag.len()..].chars().next();
+            let exact = matches!(after, Some('>') | Some(' '));
+            let end = s[a..].find(&close).map(|b| a + b + close.len());
+            let remove = match (exact, end) {
+                (true, Some(e)) => {
+                    let body = s[a..e].to_lowercase();
+                    tag == "system-reminder" || ENV.iter().any(|m| body.contains(m) && !spoken_l.contains(m))
+                }
+                _ => false,
+            };
+            match (remove, end) {
+                (true, Some(e)) => s.replace_range(a..e, ""),
+                _ => from = a + 1,
+            }
+        }
+    }
+    s
+}
+
 /// Strips wrappers a model sometimes adds despite instructions.
 /// Last safety net before anything is typed: drops tagged blocks the CLI may have injected into the
 /// conversation (e.g. `<system-reminder>…</system-reminder>`) if the model echoes them, and any line
 /// mentioning an email address the speaker didn't say.
 pub fn scrub(out: &str, spoken: &str) -> String {
-    let mut s = out.to_string();
-    for tag in ["system-reminder", "system", "context", "env", "environment", "user_info", "metadata"] {
-        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
-        while let Some(a) = s.find(&open) {
-            let end = match s[a..].find(&close) {
-                Some(b) => a + b + close.len(),
-                None => s[a..].find('\n').map(|n| a + n).unwrap_or(s.len()),
-            };
-            s.replace_range(a..end, "");
-        }
-    }
     let spoken_l = spoken.to_lowercase();
+    let s = strip_injected_blocks(out, &spoken_l);
     let is_email = |w: &str| {
         let w = w.trim_matches(|c: char| !c.is_alphanumeric());
         w.contains('@') && w.split('@').nth(1).is_some_and(|d| d.contains('.'))
@@ -370,11 +502,13 @@ pub enum Pending {
         stderr: Tail,
         codex_system: Option<String>,
         spawned: Instant,
+        timeout: Duration,
     },
     Api {
         provider: String,
         model: String,
         system: String,
+        timeout: Duration,
     },
 }
 
@@ -469,7 +603,7 @@ impl Pending {
                     .args(["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
                     .arg("--system-prompt-file")
                     .arg(&pf);
-                Self::spawn(c, None, Some(pf), None)
+                Self::spawn(c, None, Some(pf), None, timeout_for(&s.style))
             }
             "codex" => {
                 let bin = cli::find_prefer_exe("codex").ok_or("Codex (ChatGPT) isn't installed. Open Murmur › AI to set it up.")?;
@@ -489,18 +623,19 @@ impl Pending {
                     .arg(&out);
                 c.args(codex_model_args(s));
                 c.arg("-");
-                Self::spawn(c, Some(out), None, Some(system))
+                Self::spawn(c, Some(out), None, Some(system), timeout_for(&s.style))
             }
             "anthropic" | "openai" => Ok(Pending::Api {
                 provider: s.provider.clone(),
                 model: api_model(s),
                 system,
+                timeout: timeout_for(&s.style),
             }),
             _ => Ok(Pending::Off),
         }
     }
 
-    fn spawn(mut c: std::process::Command, codex_out: Option<PathBuf>, prompt_file: Option<PathBuf>, codex_system: Option<String>) -> Result<Pending, String> {
+    fn spawn(mut c: std::process::Command, codex_out: Option<PathBuf>, prompt_file: Option<PathBuf>, codex_system: Option<String>, timeout: Duration) -> Result<Pending, String> {
         let mut child = c
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -509,7 +644,7 @@ impl Pending {
             .map_err(|e| format!("Couldn't start the AI helper: {e}"))?;
         let stdout = line_reader(child.stdout.take().unwrap());
         let stderr = Tail::spawn(child.stderr.take().unwrap());
-        Ok(Pending::Cli { child, codex_out, prompt_file, stdout, stderr, codex_system, spawned: Instant::now() })
+        Ok(Pending::Cli { child, codex_out, prompt_file, stdout, stderr, codex_system, spawned: Instant::now(), timeout })
     }
 
     pub fn is_off(&self) -> bool {
@@ -536,8 +671,8 @@ impl Pending {
     pub fn finish_with(self, text: &str, message: &str) -> Result<String, String> {
         match self {
             Pending::Off => Ok(text.to_string()),
-            Pending::Api { provider, model, system } => api_call(&provider, &model, &system, message),
-            Pending::Cli { mut child, codex_out, prompt_file, stdout, stderr, codex_system, spawned } => {
+            Pending::Api { provider, model, system, timeout } => api_call(&provider, &model, &system, message, timeout),
+            Pending::Cli { mut child, codex_out, prompt_file, stdout, stderr, codex_system, spawned, timeout } => {
                 let input = match &codex_system {
                     Some(sys) => format!("{sys}\n{message}"),
                     None => {
@@ -546,7 +681,7 @@ impl Pending {
                     }
                 };
                 let sent = Instant::now();
-                let deadline = sent + TIMEOUT;
+                let deadline = sent + timeout;
                 // Write (then close) stdin on its own thread: a CLI that isn't reading must not be able
                 // to block us before the deadline even starts.
                 if let Some(mut stdin) = child.stdin.take() {
@@ -667,6 +802,10 @@ struct Diag {
 impl Diag {
     fn saw(&mut self, line: &str, sent: Instant) {
         let ms = sent.elapsed().as_millis() as u64;
+        // the CLI's model hit its output limit: the answer we paste may be incomplete
+        if line.contains("\"stop_reason\":\"max_tokens\"") {
+            crate::report("rewrite_truncated", serde_json::json!({"via": "cli"}));
+        }
         self.lines += 1;
         self.first_line_ms.get_or_insert(ms);
         let kind = match serde_json::from_str::<serde_json::Value>(line) {
@@ -766,51 +905,80 @@ pub fn parse_stream_result(out: &str) -> Result<String, String> {
     }
 }
 
-fn api_call(provider: &str, model: &str, system: &str, user: &str) -> Result<String, String> {
+/// One reply from an API, and whether it was cut off by the output limit.
+#[derive(Debug, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Runs a conversation until the model finishes: when a reply is cut off by the output limit, the
+/// partial reply goes back as the assistant turn with a request to continue (current Claude models
+/// don't accept an assistant prefill, so the follow-up is a user turn), and the pieces are joined.
+pub fn complete_until_done(user: &str, mut call: impl FnMut(&[serde_json::Value]) -> Result<Reply, String>) -> Result<String, String> {
+    let mut messages = vec![serde_json::json!({"role": "user", "content": user})];
+    let mut out = String::new();
+    for round in 0..=MAX_CONTINUATIONS {
+        let r = call(&messages)?;
+        out.push_str(&r.text);
+        if !r.truncated {
+            break;
+        }
+        crate::report("rewrite_continue", serde_json::json!({"round": round + 1, "chars_so_far": out.chars().count()}));
+        if round == MAX_CONTINUATIONS {
+            crate::report("rewrite_truncated", serde_json::json!({"rounds": round + 1}));
+            break;
+        }
+        messages.push(serde_json::json!({"role": "assistant", "content": r.text}));
+        messages.push(serde_json::json!({"role": "user", "content": CONTINUE_MSG}));
+    }
+    let t = tidy_output(&out);
+    if t.is_empty() { Err("Empty AI response".into()) } else { Ok(t) }
+}
+
+/// Text and stop state of an Anthropic Messages response. Every text block counts (with thinking
+/// on, the first block can be a thinking block); "refusal" is an error, not an answer.
+pub fn anthropic_reply(v: &serde_json::Value) -> Result<Reply, String> {
+    if v["stop_reason"] == "refusal" {
+        return Err("Claude declined this request, so Murmur pasted your raw words.".into());
+    }
+    let text: String = v["content"].as_array().map(|b| b.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect()).unwrap_or_default();
+    Ok(Reply { text, truncated: v["stop_reason"] == "max_tokens" })
+}
+
+/// Text and stop state of an OpenAI chat completion ("length" = cut off).
+pub fn openai_reply(v: &serde_json::Value) -> Result<Reply, String> {
+    let c = &v["choices"][0];
+    Ok(Reply { text: c["message"]["content"].as_str().unwrap_or("").to_string(), truncated: c["finish_reason"] == "length" })
+}
+
+fn api_call(provider: &str, model: &str, system: &str, user: &str, timeout: Duration) -> Result<String, String> {
     let key_name = if provider == "anthropic" { "anthropic_key" } else { "openai_key" };
     let key = settings::get_secret(key_name).ok_or("Add your API key in Murmur › AI.")?;
-    let client = reqwest::blocking::Client::builder().timeout(TIMEOUT).build().map_err(|e| e.to_string())?;
-    let (resp, path): (_, &[&str]) = if provider == "anthropic" {
-        (
+    let client = reqwest::blocking::Client::builder().timeout(timeout).build().map_err(|e| e.to_string())?;
+    complete_until_done(user, |messages| {
+        let resp = if provider == "anthropic" {
             client
                 .post("https://api.anthropic.com/v1/messages")
-                .header("x-api-key", key)
+                .header("x-api-key", &key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&serde_json::json!({
-                    "model": model, "max_tokens": 2048, "system": system,
-                    "messages": [{"role": "user", "content": user}]
-                }))
-                .send(),
-            &["content", "0", "text"],
-        )
-    } else {
-        (
-            client
-                .post("https://api.openai.com/v1/chat/completions")
-                .bearer_auth(key)
-                .json(&serde_json::json!({
-                    "model": model,
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]
-                }))
-                .send(),
-            &["choices", "0", "message", "content"],
-        )
-    };
-    let resp = resp.map_err(|e| format!("Network error: {e}"))?;
-    let code = resp.status();
-    let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
-    if !code.is_success() {
-        let msg = v["error"]["message"].as_str().unwrap_or("request failed");
-        return Err(format!("{} error {}: {msg}", provider_label(provider), code.as_u16()));
-    }
-    let mut cur = &v;
-    for k in path {
-        cur = match k.parse::<usize>() {
-            Ok(i) => &cur[i],
-            Err(_) => &cur[*k],
+                .json(&serde_json::json!({"model": model, "max_tokens": API_MAX_TOKENS, "system": system, "messages": messages}))
+                .send()
+        } else {
+            let mut all = vec![serde_json::json!({"role": "system", "content": system})];
+            all.extend_from_slice(messages);
+            // no max_completion_tokens: the model's own limit applies
+            client.post("https://api.openai.com/v1/chat/completions").bearer_auth(&key).json(&serde_json::json!({"model": model, "messages": all})).send()
         };
-    }
-    cur.as_str().map(tidy_output).filter(|s| !s.is_empty()).ok_or_else(|| "Empty AI response".into())
+        let resp = resp.map_err(|e| format!("Network error: {e}"))?;
+        let code = resp.status();
+        let v: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
+        if !code.is_success() {
+            let msg = v["error"]["message"].as_str().unwrap_or("request failed");
+            return Err(format!("{} error {}: {msg}", provider_label(provider), code.as_u16()));
+        }
+        if provider == "anthropic" { anthropic_reply(&v) } else { openai_reply(&v) }
+    })
 }
 
 #[cfg(test)]
@@ -826,6 +994,114 @@ mod tests {
         assert_eq!(trivial_for("I'm sorry.", "prompt").as_deref(), Some("I'm sorry."));
         assert_eq!(trivial_for("research the top articles on context engineering", "prompt"), None);
         assert_eq!(trivial_for("sounds good", "clean").as_deref(), Some("Sounds good"));
+    }
+
+    #[test]
+    fn long_prompts_keep_their_tags_and_every_line() {
+        // the regression: "<context" / "<system" / "<env" mentions cut the rest of the line, and
+        // whole list items, out of generated prompts
+        let long: String = (1..=400).map(|i| format!("- Requirement {i}: keep every concrete detail.\n")).collect();
+        let out = format!("**Goal:** Ship it.\n<context>\nThe app is a Tauri dictation tool.\n</context>\n\
+- Classify each transcript (e.g. <system design>, <env setup>) and pick a mode.\n\
+4. Wrap the background in <context> tags and the rules in <rules>.\n{long}**Output format:** a diff.");
+        let kept = scrub(&out, "ship it");
+        assert_eq!(kept, out.trim(), "nothing may be removed from a legitimate prompt");
+        assert!(kept.contains("(e.g. <system design>, <env setup>) and pick a mode."));
+        assert!(kept.contains("4. Wrap the background"));
+        assert!(kept.ends_with("**Output format:** a diff."));
+        // what scrub is for still works: echoed CLI blocks go, with or without environment details
+        let echoed = "Fix the bug.\n<system-reminder>\nYou have tools.\n</system-reminder>\n<env>\nWorking directory: /private/var/folders/x\n</env>\nThanks";
+        assert_eq!(scrub(echoed, "fix the bug thanks"), "Fix the bug.\n\n\nThanks");
+    }
+
+    #[test]
+    fn cut_off_replies_continue_until_done() {
+        // first reply stops at the output limit, second finishes: both parts are joined and the
+        // follow-up sends the partial reply back with a continue request
+        let mut seen = Vec::new();
+        let parts = ["**Goal:** Build the classifier.\n**Steps:**\n1. Add the", " mode table.\n2. Add tests."];
+        let mut i = 0;
+        let out = complete_until_done("<transcript>x</transcript>", |msgs| {
+            seen.push(msgs.len());
+            let r = Reply { text: parts[i].to_string(), truncated: i == 0 };
+            i += 1;
+            Ok(r)
+        })
+        .unwrap();
+        assert_eq!(out, "**Goal:** Build the classifier.\n**Steps:**\n1. Add the mode table.\n2. Add tests.");
+        assert_eq!(seen, vec![1, 3]);
+        // a reply that is never cut off is one request
+        let mut calls = 0;
+        let one = complete_until_done("u", |_| {
+            calls += 1;
+            Ok(Reply { text: "done".into(), truncated: false })
+        });
+        assert_eq!((one.unwrap(), calls), ("done".to_string(), 1));
+        // a model stuck at the limit stops after the continuation guard instead of looping forever
+        let mut n = 0;
+        let stuck = complete_until_done("u", |_| {
+            n += 1;
+            Ok(Reply { text: "x".into(), truncated: true })
+        });
+        assert_eq!(n, MAX_CONTINUATIONS + 1);
+        assert_eq!(stuck.unwrap().len(), MAX_CONTINUATIONS + 1);
+    }
+
+    #[test]
+    fn api_replies_report_truncation() {
+        let a = serde_json::json!({"stop_reason": "max_tokens", "content": [{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Part one"}, {"type": "text", "text": ", part two"}]});
+        assert_eq!(anthropic_reply(&a).unwrap(), Reply { text: "Part one, part two".into(), truncated: true });
+        let done = serde_json::json!({"stop_reason": "end_turn", "content": [{"type": "text", "text": "All of it."}]});
+        assert!(!anthropic_reply(&done).unwrap().truncated);
+        assert!(anthropic_reply(&serde_json::json!({"stop_reason": "refusal", "content": []})).is_err());
+        let o = serde_json::json!({"choices": [{"finish_reason": "length", "message": {"content": "Half"}}]});
+        assert_eq!(openai_reply(&o).unwrap(), Reply { text: "Half".into(), truncated: true });
+        let o2 = serde_json::json!({"choices": [{"finish_reason": "stop", "message": {"content": "Whole"}}]});
+        assert!(!openai_reply(&o2).unwrap().truncated);
+    }
+
+    #[test]
+    fn prompt_has_no_length_cap() {
+        let p = system_prompt(&Settings { style: "prompt".into(), ..Default::default() });
+        assert!(!p.contains("150-400") && !p.contains("words;"), "no word budget in the prompt engineer");
+        assert!(p.contains("as long as the task needs") && p.contains("<mode>"));
+        assert!(timeout_for("prompt") > timeout_for("clean"));
+        assert!(API_MAX_TOKENS >= 16_000);
+    }
+
+    #[test]
+    fn picks_a_prompt_mode() {
+        let cases = [
+            ("the login page crashes with a null pointer error in the react component, fix the bug and add tests", PromptMode::Coding),
+            ("write a friendly email to my landlord about the broken heater, warm tone, short", PromptMode::Writing),
+            ("research the latest studies on intermittent fasting and find sources with citations", PromptMode::Research),
+            ("analyze this spreadsheet of monthly revenue and chart the trends by region", PromptMode::Analysis),
+            ("plan a three day trip to Tokyo with an itinerary and a budget", PromptMode::Planning),
+            ("tell me a joke about cats", PromptMode::General),
+        ];
+        for (t, want) in cases {
+            assert_eq!(prompt_mode(t), want, "{t}");
+        }
+        let m = message_for("prompt", "fix the bug in the rust function");
+        assert!(m.starts_with("<transcript>") && m.contains("<mode>coding</mode>"), "{m}");
+        assert!(!message_for("clean", "fix the bug").contains("<mode>"), "only Prompt Mode gets hints");
+    }
+
+    #[test]
+    fn questions_follow_what_was_said() {
+        // explicit instruction: the message tells the model, and strip_questions guarantees it
+        let m = message_for("prompt", "Refactor the parser. No questions, just do it.");
+        assert!(m.contains("<questions>none"), "{m}");
+        let t = strip_questions("**Goal:** Refactor.\n\nState assumptions or ask up to 3 clarifying questions if something is missing.");
+        assert!(!t.contains("ask up to 3") && t.contains("Proceed without asking clarifying questions"), "{t}");
+        // talking ABOUT the rule is not the rule: this is the transcript that wrongly got "no questions"
+        let about = "It also like unexpectedly stops sometimes and there's like caps on the number of units you can talk. \
+It should go as high as it can and it shouldn't always say no questions. If I say no questions should be asked it should \
+say no questions should be asked not three questions.";
+        assert!(!forbids_questions(about), "a description of the feature is not an instruction");
+        assert!(!message_for("prompt", about).contains("<questions>"));
+        // questions allowed: the default system prompt keeps the clarifying-question line
+        assert!(system_prompt(&Settings { style: "prompt".into(), ..Default::default() }).contains("ask up to 3"));
     }
 
     #[test]
@@ -932,6 +1208,21 @@ mod tests {
         let out = p.finish_with("make this more formal", &edit_message(sel, "make this more formal")).unwrap();
         println!("EDIT {out}");
         assert!(!out.to_lowercase().contains("gonna") && out.to_lowercase().contains("week"));
+    }
+
+    /// Live check of Prompt Mode on a transcript from MURMUR_LIVE_TEXT:
+    /// `cargo test --lib live_prompt -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_prompt() {
+        let mut s: Settings = settings::load(&settings::config_dir().join("settings.json"));
+        s.style = "prompt".into();
+        let raw = std::env::var("MURMUR_LIVE_TEXT").unwrap();
+        let p = Pending::start(&s).unwrap();
+        let t0 = Instant::now();
+        let out = scrub(&p.finish_with(&raw, &message_for("prompt", &raw)).unwrap(), &raw);
+        let out = if forbids_questions(&raw) { strip_questions(&out) } else { out };
+        println!("MODE {} QUESTIONS_FORBIDDEN {} MS {} WORDS {}\n{out}", prompt_mode(&raw).as_str(), forbids_questions(&raw), t0.elapsed().as_millis(), out.split_whitespace().count());
     }
 
     #[test]

@@ -475,7 +475,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
             }
             None => {
                 emit_phase(app, "rewriting", Some(raw.clone()), Some(if s.style == "prompt" { format!("prompt:{}", llm::provider_label(&s.provider)) } else { llm::provider_label(&s.provider).into() }), false);
-                p.finish(&raw).map(|t| llm::scrub(&t, &raw)).map(|t| {
+                p.finish_with(&raw, &llm::message_for(&s.style, &raw)).map(|t| llm::scrub(&t, &raw)).map(|t| {
                     // Prompt Mode with questions off, or "no questions" said aloud: no question line, whatever the model wrote
                     if s.style == "prompt" && (!s.prompt_questions || llm::forbids_questions(&raw)) { llm::strip_questions(&t) } else { t }
                 }).inspect(|_| {
