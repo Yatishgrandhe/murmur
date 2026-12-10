@@ -49,6 +49,7 @@ const ICON = {
   key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>',
   wave: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 10v4M7 7v10M11 4v16M15 8v8M19 6v12M23 11v2"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5zM4 19.5A1.5 1.5 0 0 0 5.5 21H20"/></svg>',
+  update: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9"/><path d="M18.5 3v4.2h-4.2M5.5 21v-4.2h4.2"/></svg>',
   clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
@@ -300,14 +301,16 @@ function renderUpdateControls() {
   $('#updFill').style.width = pct + '%';
   btn.disabled = u.state === 'checking' || u.state === 'downloading';
   btn.textContent = u.state === 'ready' ? 'Restart to Update' : u.state === 'checking' ? 'Checking…' : u.state === 'downloading' ? `Downloading ${pct}%` : 'Check for Updates';
-  status.textContent = u.state === 'ready' ? `Murmur ${u.version} is downloaded and ready. You have ${v}.`
-    : u.state === 'downloading' ? `Downloading Murmur ${u.version}…`
+  $('#updVersion').textContent = `Murmur ${v}`;
+  status.textContent = u.state === 'ready' ? `Version ${u.version} is downloaded. Restart to switch, or it installs by itself when you're not dictating.`
+    : u.state === 'downloading' ? `Downloading version ${u.version}…`
     : u.state === 'checking' ? 'Looking for a new version…'
-    : u.state === 'error' ? `Couldn't check: ${u.error || 'unknown error'}. You have ${v}.`
-    : `You have Murmur ${v}, the latest version.`;
+    : u.state === 'error' ? `Couldn't check for updates: ${u.error || 'unknown error'}`
+    : 'This is the latest version.';
   status.classList.toggle('err', u.state === 'error');
   chip.textContent = u.state === 'ready' ? `Update to ${u.version}` : u.state === 'downloading' ? `Updating… ${pct}%` : 'v' + v;
   chip.classList.toggle('ready', u.state === 'ready');
+  $('#navUpdBadge').classList.toggle('hidden', u.state !== 'ready');
   chip.title = u.state === 'ready' ? 'Restart Murmur into the new version' : 'Check for updates';
 }
 async function updateAction() {
@@ -328,7 +331,7 @@ $('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.
 $('#updAction').onclick = updateAction;
 // the sidebar chip: installs a ready update, otherwise opens the Updates card and checks
 $('#ver').onclick = () => {
-  if ((st.update || {}).state !== 'ready') go('shortcut');
+  if ((st.update || {}).state !== 'ready') go('updates');
   updateAction();
 };
 listen('update', u => { st.update = u; renderUpdate(); renderUpdateControls(); });
