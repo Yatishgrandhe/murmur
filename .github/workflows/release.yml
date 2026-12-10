@@ -182,3 +182,14 @@ jobs:
               || { echo "::error::Murmur.app is not signed with Murmur's certificate"; exit 1; }
           fi
           echo "Signature OK"
+
+  # Point the website's fallback download links at this release. Drafts are pinned when they are
+  # published (website-links.yml listens for that).
+  website:
+    needs: [plan, build]
+    if: needs.plan.outputs.skip != 'true' && !inputs.draft
+    permissions:
+      contents: write
+    uses: ./.github/workflows/website-links.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
