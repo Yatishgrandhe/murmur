@@ -181,3 +181,25 @@ test('the settings toggle also checks the microphone before turning the wake wor
   assert.ok(ui.calls.some(([c, a]) => c === 'request_permission' && a?.which === 'mic'), 'it points the user to the microphone setting');
   assert.deepEqual(ui.errors, []);
 });
+
+test('the update button is always visible and does the next step', async () => {
+  const ui = await boot({ settings: { onboarded: true }, history: [{ ts: Date.now(), raw: 'a', text: 'A', provider: 'claude', seconds: 1, ms: 300 }] });
+  const { $, tick, emit, calls, errors } = ui;
+  // up to date: a real button, and the sidebar shows the version
+  assert.equal($('#updAction').textContent, 'Check for Updates');
+  assert.ok(!$('#updatesCard').classList.contains('hidden'));
+  assert.equal($('#ver').textContent, 'v0.0.0-test');
+  $('#updAction').click(); await tick(20);
+  assert.ok(calls.some(([c]) => c === 'check_update'), 'the button checks for updates');
+  // downloading: progress on the button and the chip
+  emit('update', { state: 'downloading', version: '9.9.9', progress: 40 }); await tick(10);
+  assert.equal($('#updAction').textContent, 'Downloading 40%');
+  assert.ok($('#updAction').disabled && !$('#updBar').classList.contains('hidden'));
+  // ready: the button and the highlighted chip both restart into the new version
+  emit('update', { state: 'ready', version: '9.9.9' }); await tick(10);
+  assert.equal($('#updAction').textContent, 'Restart to Update');
+  assert.ok($('#ver').classList.contains('ready') && $('#ver').textContent === 'Update to 9.9.9');
+  $('#ver').click(); await tick(20);
+  assert.ok(calls.some(([c]) => c === 'install_update'), 'the sidebar chip installs a ready update');
+  assert.deepEqual(errors, []);
+});

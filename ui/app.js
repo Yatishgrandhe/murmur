@@ -49,6 +49,7 @@ const ICON = {
   key: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>',
   wave: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 10v4M7 7v10M11 4v16M15 8v8M19 6v12M23 11v2"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5zM4 19.5A1.5 1.5 0 0 0 5.5 21H20"/></svg>',
+  update: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9"/><path d="M18.5 3v4.2h-4.2M5.5 21v-4.2h4.2"/></svg>',
   clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
@@ -289,15 +290,51 @@ function renderUpdate() {
     : `${u.progress ?? 0}%` + (auto ? ' · it installs by itself when you’re not using Murmur.' : '');
   $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
 }
+
+// The Updates card (Shortcut page) and the version chip in the sidebar: always visible, one
+// button that does the next thing (check, or restart into a downloaded update).
+function renderUpdateControls() {
+  const u = st.update || {}, v = st.version || '';
+  const btn = $('#updAction'), status = $('#updStatus'), chip = $('#ver');
+  const pct = Math.max(0, Math.min(100, u.progress ?? 0));
+  $('#updBar').classList.toggle('hidden', u.state !== 'downloading');
+  $('#updFill').style.width = pct + '%';
+  btn.disabled = u.state === 'checking' || u.state === 'downloading';
+  btn.textContent = u.state === 'ready' ? 'Restart to Update' : u.state === 'checking' ? 'Checking…' : u.state === 'downloading' ? `Downloading ${pct}%` : 'Check for Updates';
+  $('#updVersion').textContent = `Murmur ${v}`;
+  status.textContent = u.state === 'ready' ? `Version ${u.version} is downloaded. Restart to switch, or it installs by itself when you're not dictating.`
+    : u.state === 'downloading' ? `Downloading version ${u.version}…`
+    : u.state === 'checking' ? 'Looking for a new version…'
+    : u.state === 'error' ? `Couldn't check for updates: ${u.error || 'unknown error'}`
+    : 'This is the latest version.';
+  status.classList.toggle('err', u.state === 'error');
+  chip.textContent = u.state === 'ready' ? `Update to ${u.version}` : u.state === 'downloading' ? `Updating… ${pct}%` : 'v' + v;
+  chip.classList.toggle('ready', u.state === 'ready');
+  $('#navUpdBadge').classList.toggle('hidden', u.state !== 'ready');
+  chip.title = u.state === 'ready' ? 'Restart Murmur into the new version' : 'Check for updates';
+}
+async function updateAction() {
+  const u = st.update || {};
+  if (u.state === 'ready') {
+    try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); }
+    return;
+  }
+  if (u.state === 'downloading' || u.state === 'checking') return;
+  st.update = { ...u, state: 'checking' }; renderUpdateControls();
+  try { st.update = (await invoke('check_update')) || { state: 'current' }; } catch (e) { st.update = { state: 'error', error: String(e) }; }
+  renderUpdate(); renderUpdateControls();
+  const n = st.update;
+  toast(n.state === 'current' ? `You're on the latest version (${st.version})` : n.state === 'ready' ? `Murmur ${n.version} is ready: press Restart to Update` : n.state === 'error' ? (n.error || 'Update check failed') : 'Downloading the update…');
+}
 $('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };
 $('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.checked })) renderUpdate(); };
-$('#checkUpd').onclick = async e => {
-  e.preventDefault(); toast('Checking for updates…');
-  st.update = await invoke('check_update'); renderUpdate();
-  const u = st.update;
-  toast(u.state === 'current' ? `You're on the latest version (${st.version})` : u.state === 'ready' ? `Murmur ${u.version} is ready to install` : u.state === 'error' ? (u.error || 'Update check failed') : 'Downloading update…');
+$('#updAction').onclick = updateAction;
+// the sidebar chip: installs a ready update, otherwise opens the Updates card and checks
+$('#ver').onclick = () => {
+  if ((st.update || {}).state !== 'ready') go('updates');
+  updateAction();
 };
-listen('update', u => { st.update = u; renderUpdate(); });
+listen('update', u => { st.update = u; renderUpdate(); renderUpdateControls(); });
 
 function renderStyle() {
   $$('#styles button').forEach(b => b.classList.toggle('on', b.dataset.v === st.settings.style));
@@ -718,7 +755,7 @@ function dismissSplash() {
   if (st.vibrancy) document.documentElement.classList.add('vibrant');
   if (st.platform === 'windows') document.documentElement.classList.add('win');
   paintPlatform();
-  $('#ver').textContent = 'v' + st.version;
+  renderUpdateControls();
   paintIcons();
   renderAll();
   dismissSplash();
