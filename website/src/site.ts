@@ -1,9 +1,9 @@
 export const REPO = 'https://github.com/Yatishgrandhe/murmur';
 export const RELEASES = `${REPO}/releases/latest`;
-/** Pinned fallback when the GitHub API can't be reached: the v0.7.5 assets (names as published on the release). */
-const PINNED = 'v0.7.5';
-export const WIN_EXE = `${REPO}/releases/download/${PINNED}/Murmur_0.7.5_x64-setup.exe`;
-export const MAC_DMG = `${REPO}/releases/download/${PINNED}/Murmur_0.7.5_aarch64.dmg`;
+/** Pinned fallback when the GitHub API can't be reached: the v0.7.6 assets (names as published on the release). */
+const PINNED = 'v0.7.6';
+export const WIN_EXE = `${REPO}/releases/download/${PINNED}/Murmur_0.7.6_x64-setup.exe`;
+export const MAC_DMG = `${REPO}/releases/download/${PINNED}/Murmur_0.7.6_aarch64.dmg`;
 
 export type OS = 'mac' | 'windows';
 type NavigatorUA = Navigator & { userAgentData?: { platform?: string } };
@@ -33,7 +33,7 @@ export const FALLBACK_INSTALLER: Installer = { url: WIN_EXE, size: '30.2 MB', ta
 const mb = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MB`;
 
 let pending: Promise<Installer> | null = null;
-/** One request per page load; falls back to the pinned v0.7.5 installers if GitHub can't be reached. */
+/** One request per page load; falls back to the pinned v0.7.6 installers if GitHub can't be reached. */
 export function latestInstaller(): Promise<Installer> {
   pending ??= fetch('https://api.github.com/repos/Yatishgrandhe/murmur/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
     .then((r) => (r.ok ? r.json() : Promise.reject(r.status)))
