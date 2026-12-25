@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 
 // ───────── bridge (with a mock so the UI can be previewed in a browser) ─────────
 const mock = (() => {
-  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 1000, prompt_questions: true, onboarded: !location.hash.includes('onboard') };
+  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 3000, prompt_questions: true, onboarded: !location.hash.includes('onboard') };
   const now = Date.now();
   const history = [
     { ts: now - 6e4, raw: 'um so can you send me the the report by friday no sorry thursday thanks', text: 'Can you send me the report by Thursday? Thanks!', provider: 'claude', seconds: 5.2, ms: 1180 },
@@ -15,7 +15,7 @@ const mock = (() => {
   ];
   return {
     get_state: () => ({ settings: s, history, platform: 'macos', vibrancy: false, defaultShortcut: 'Alt+Space', launchAtLogin: false, version: '0.7.4',
-      speech: { engine: 'local', ready: true, can_request: false, on_device: true, detail: 'Whisper tiny.en on this computer' },
+      speech: { engine: 'local', ready: true, can_request: false, on_device: true, detail: 'Whisper small.en on this computer' },
       systemSpeech: { engine: 'apple', ready: true, can_request: false, on_device: true, detail: 'Apple speech recognition, on this Mac' },
       update: { state: location.hash.includes('update') ? 'ready' : 'current', version: location.hash.includes('update') ? '0.7.1' : null },
       contexts: [{ id: 'chat', label: 'Chat', default: 'casual' }, { id: 'email', label: 'Email', default: 'email' }, { id: 'code', label: 'Code & terminal', default: 'clean' }, { id: 'ai', label: 'AI assistants', default: 'prompt' }, { id: 'docs', label: 'Notes & docs', default: '' }] }),
@@ -395,7 +395,22 @@ $('#wakeWord').onchange = async e => {
   if (e.target.checked && !(await enableWake())) { e.target.checked = false; return toast(WAKE_MIC_NOTE()); }
   if (await save({ wake_word: e.target.checked })) { $('#wakeRow').classList.toggle('hidden', !e.target.checked); toast(e.target.checked ? `Say "${st.settings.wake_phrase}" to start` : 'Wake word off'); } };
 $('#promptQuestions').onchange = e => save({ prompt_questions: e.target.checked });
-$('#endPause').onchange = e => save({ end_pause_ms: +e.target.value });
+// The quiet pause that ends a hands-free take. A saved value that isn't in the list is added to it,
+// so the select never shows up blank.
+const pauseMs = () => st.settings.end_pause_ms || 3000;
+const pauseText = () => `${+(pauseMs() / 1000).toFixed(2)} s`;
+function paintPause() {
+  const sel = $('#endPause');
+  sel.querySelector('[data-custom]')?.remove();
+  if (![...sel.options].some(o => +o.value === pauseMs())) {
+    const o = document.createElement('option');
+    o.value = String(pauseMs()); o.textContent = pauseText(); o.dataset.custom = '';
+    sel.insertBefore(o, [...sel.options].find(x => +x.value > pauseMs()) || null);
+  }
+  sel.value = String(pauseMs());
+  $$('[data-pause]').forEach(e => { e.textContent = pauseText(); });
+}
+$('#endPause').onchange = async e => { await save({ end_pause_ms: +e.target.value }); paintPause(); };
 $('#wakePhrase').onchange = async e => {
   const v = e.target.value.trim();
   if (v.split(/\s+/).length > 4) { e.target.value = st.settings.wake_phrase; return toast('Keep it to 1–4 words'); }
@@ -418,8 +433,8 @@ function renderSpeech() {
   let body;
   if (eng === 'local') {
     const ready = sp.engine === 'local';
-    body = `<div class="pd"><div class="grow"><b>Whisper tiny.en · on this computer</b><p>${ready
-        ? 'Free, offline and private: the 32 MB model came with Murmur and runs on this computer. A few seconds of speech take well under a second. Nothing is sent anywhere.'
+    body = `<div class="pd"><div class="grow"><b>Whisper small.en · on this computer</b><p>${ready
+        ? 'Free, offline and private: the speech model came with Murmur and runs on this computer. Nothing is sent anywhere.'
         : esc(english ? (sp.detail || 'The speech model is loading…') : `This model understands English only, so for this language Murmur uses ${using}.`)}</p></div>${ready ? '<span class="badge ok">Ready</span>' : '<span class="badge no">' + (english ? 'Not ready' : 'English only') + '</span>'}</div>
       <p class="muted" style="margin:12px 0 0">Your Dictionary words are given to the model as spelling hints. Claude or ChatGPT then rewrites the transcript (or pick Raw transcript in AI Rewrite). ${mac ? ' The wake word uses this model too.' : ''}</p>`;
   } else if (eng === 'chatgpt') {
@@ -658,7 +673,7 @@ function renderOb() {
   } else if (step === 'wake') {
     const on = !!st.settings.wake_word, phrase = esc(st.settings.wake_phrase || 'Hey Murmur');
     b.innerHTML = `<h1>Wake word</h1>
-      <p>Say “${phrase}” to start dictating without touching the keyboard, the way you'd say “Hey Siri”. Say it alone and then talk, or all at once: “${phrase}, tell John I'm running late.”</p>
+      <p>Say “${phrase}” to start dictating without touching the keyboard, the way you'd say “Hey Siri”. Say it alone and then talk, or all at once: “${phrase}, tell John I'm running late.” It ends ${pauseText()} after you stop talking, or right away with the stop button on the pill.</p>
       <div class="ob-opts">
         <div class="ob-opt ${on ? 'on' : ''}" data-wake="on"><div><b>Turn it on</b><span>Start a dictation by voice, any time</span></div><span class="st ${on ? 'ok' : ''}">${on ? 'On' : ''}</span></div>
         <div class="ob-opt ${on ? '' : 'on'}" data-wake="off"><div><b>Not now</b><span>Use the shortcut. You can turn it on later in Settings › Shortcut.</span></div></div>
@@ -743,7 +758,7 @@ async function checkInstallers() {
 function renderAll() {
   paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderAppStyles(); renderUpdate(); renderSpeech(); renderChips(); renderHistory(); renderStatus(); renderPerm();
   $('#sounds').checked = st.settings.sounds; $('#restore').checked = st.settings.restore_clipboard; $('#autostart').checked = st.launchAtLogin;
-  $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word); $('#endPause').value = String(st.settings.end_pause_ms || 1000); $('#promptQuestions').checked = st.settings.prompt_questions !== false;
+  $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word); paintPause(); $('#promptQuestions').checked = st.settings.prompt_questions !== false;
 }
 const bootStart = performance.now();
 function dismissSplash() {

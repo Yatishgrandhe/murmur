@@ -12,4 +12,4 @@ npm run build    # static files in dist/
 
 Twelve sections that alternate black, light, white and one cobalt section (most are one screen tall; Connect, Install and FAQ grow when they need to): desktop hero with a live dictation loop, mess → message with a style picker (Prompt Mode, "no questions"), 3D shortcut keys (hold, hands-free with its pause, the pill's stop button, Esc), "Hey Murmur", windows cascade (per-app and per-website styles), AI picker, Connect your AI, Dictionary + History windows, privacy, permissions, install (macOS / Windows, OS auto-detected), FAQ + download.
 
-Download links come from the GitHub API's latest release, with the v0.7.4 assets pinned in `src/site.ts` as the fallback.
+Download links come from the GitHub API's latest release, with the last release's assets pinned in `src/pinned-release.json` as the fallback. That file is updated automatically after each release by `.github/workflows/website-links.yml`.

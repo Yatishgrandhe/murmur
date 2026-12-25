@@ -42,7 +42,7 @@
           <div class="hero-in">
             <h1>Speak. It writes.</h1>
             <p>Hold <span class="keys" data-shortcut></span> anywhere, talk naturally, let go. Polished text lands where your cursor is.</p>
-            <div class="hint">Quick tap = hands-free · <kbd>esc</kbd> cancels</div>
+            <div class="hint">Quick tap = hands-free, ends after <span data-pause>3 s</span> of quiet or with the stop button · <kbd>esc</kbd> cancels</div>
           </div>
         </div>
         <div class="card update hidden" id="updateCard">
@@ -107,7 +107,7 @@
 
       <!-- SHORTCUT -->
       <section data-s="shortcut">
-        <header><h2>Shortcut</h2><p>Works in every app. Hold to talk, or tap once for hands-free and tap again to finish.</p></header>
+        <header><h2>Shortcut</h2><p>Works in every app. Hold to talk, or tap once for hands-free and tap again to finish. Hands-free also ends <span data-pause>3 s</span> after you stop talking, or right away with the stop button on the pill.</p></header>
         <div class="card center">
           <button class="recorder" id="recorder"><span class="keys lg" id="recKeys" data-shortcut></span><span class="rec-hint" id="recHint">Click to change</span></button>
           <div class="row-btns"><button class="btn ghost" id="resetShortcut">Reset to default</button></div>
@@ -121,8 +121,8 @@
         <div class="card toggles">
           <label class="tog"><div><b>Wake word</b><span>Say the phrase to start dictating, no keys needed. Say it alone and then talk, or all at once: "Hey Murmur, tell John I'm running late." Listening happens on this computer, but the mic stays on (<span data-win="Windows shows the microphone icon in the taskbar">macOS shows the orange dot</span>).</span></div><input type="checkbox" id="wakeWord"><i></i></label>
           <div class="keyrow" id="wakeRow" style="margin:0 0 14px"><input class="field" id="wakePhrase" placeholder="Hey Murmur" maxlength="40"></div>
-          <label class="tog"><div><b>Stop after a pause of</b><span>Hands-free takes end by themselves this long after you stop talking. Chat apps and the wake word use 0.7 s at most, since the conversation is live. The stop button on the pill ends a take right away.</span></div>
-            <select class="field" id="endPause" style="width:auto"><option value="600">0.6 s</option><option value="800">0.8 s</option><option value="1000">1 s</option><option value="1500">1.5 s</option><option value="2200">2.2 s</option><option value="3000">3 s</option></select></label>
+          <label class="tog"><div><b>Stop after a pause of</b><span>Hands-free takes end by themselves this long after you stop talking (3 s unless you change it), in every app and with the wake word. The stop button on the pill ends one right away.</span></div>
+            <select class="field" id="endPause" style="width:auto"><option value="1500">1.5 s</option><option value="2000">2 s</option><option value="3000" selected>3 s</option><option value="4000">4 s</option><option value="5000">5 s</option></select></label>
         </div>
         <div class="card perm hidden" id="permCard">
           <div><b>Accessibility access</b><span id="permText">Needed so Murmur can paste into other apps.</span></div>
@@ -132,7 +132,7 @@
 
       <!-- VOICE -->
       <section data-s="voice">
-        <header><h2>Voice</h2><p>How Murmur turns your voice into words. By default a small speech model that came with Murmur does it on this computer: free, offline, under a second.</p></header>
+        <header><h2>Voice</h2><p>How Murmur turns your voice into words. By default the speech model that came with Murmur does it on this computer, free and offline.</p></header>
         <div class="models" id="models"></div>
         <div class="card">
           <div class="card-h"><h3>Language</h3><span class="muted">The language you speak</span></div>

@@ -2,6 +2,8 @@
 //! then the user's previous clipboard is put back.
 
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Retries a clipboard call while another app holds the clipboard (up to 5 tries, 40 ms apart).
@@ -19,21 +21,217 @@ fn with_retry<T, E: std::fmt::Display>(mut f: impl FnMut() -> Result<T, E>) -> R
     Err(last)
 }
 
+/// How long the dictation stays on the clipboard before the old contents come back. Apps (Electron,
+/// Chrome, remote desktops) read the pasteboard some time after the keystroke; restoring too early
+/// pastes the old clipboard instead.
+const RESTORE_AFTER: Duration = Duration::from_millis(1500);
+
+/// A restore that hasn't happened yet: what to put back, and the clipboard's change stamp right
+/// after our own write. A different stamp later means someone copied something since.
+struct Pending {
+    id: u64,
+    stamp: u64,
+    saved: clip::Saved,
+}
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+static PASTES: AtomicU64 = AtomicU64::new(0);
+
+fn untouched(stamp_after_our_write: u64, stamp_now: u64) -> bool {
+    stamp_after_our_write == stamp_now
+}
+
+/// Pastes `text` into the app in front. With `restore`, the previous clipboard comes back a moment
+/// later (on a background thread), unless something else was copied in the meantime. On macOS every
+/// pasteboard item and type is kept (images, files, rich text); on Windows only plain text or an
+/// image survives, other formats (file lists, rich text) are replaced by the dictation or its text.
 pub fn paste(text: &str, restore: bool) -> Result<(), String> {
     let mut cb = with_retry(arboard::Clipboard::new)?;
-    let previous = if restore { cb.get_text().ok() } else { None };
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    // Two pastes in a row: the clipboard still holds our last dictation, so the thing to bring back
+    // is what was there before that one.
+    let saved = match pending.take() {
+        _ if !restore => None,
+        Some(p) if untouched(p.stamp, clip::stamp(&mut cb)) => Some(p.saved),
+        _ => clip::save(&mut cb),
+    };
     with_retry(|| cb.set_text(text.to_string()))?;
+    let stamp = clip::stamp(&mut cb);
     std::thread::sleep(Duration::from_millis(30));
-    press_paste()?;
-    if let Some(prev) = previous {
-        // Chrome/Electron read the pasteboard asynchronously; give them time before restoring
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = with_retry(|| cb.set_text(prev.clone()));
+    press_paste()?; // on failure the dictation stays on the clipboard
+    if let Some(saved) = saved {
+        let id = PASTES.fetch_add(1, Ordering::Relaxed);
+        *pending = Some(Pending { id, stamp, saved });
+        std::thread::spawn(move || restore_later(id));
     }
     Ok(())
 }
 
+/// Puts text on the clipboard; another app may hold it for a moment, so this retries.
+pub fn copy(text: &str) -> Result<(), String> {
+    let mut cb = with_retry(arboard::Clipboard::new)?;
+    with_retry(|| cb.set_text(text.to_string()))
+}
+
+fn restore_later(id: u64) {
+    std::thread::sleep(RESTORE_AFTER);
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.as_ref().map(|p| p.id) != Some(id) {
+        return; // a newer paste took over
+    }
+    let Some(p) = pending.take() else { return };
+    let Ok(mut cb) = with_retry(arboard::Clipboard::new) else { return };
+    if untouched(p.stamp, clip::stamp(&mut cb)) {
+        clip::restore(&mut cb, p.saved);
+    }
+}
+
+/// The whole general pasteboard: every item with every type, so restoring loses nothing.
+#[cfg(target_os = "macos")]
+mod clip {
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+    use std::ffi::c_void;
+
+    /// Items, each a list of (type, data).
+    pub type Saved = Vec<Vec<(String, Vec<u8>)>>;
+
+    unsafe fn general() -> Option<Retained<AnyObject>> {
+        msg_send![class!(NSPasteboard), generalPasteboard]
+    }
+
+    pub fn stamp(_: &mut arboard::Clipboard) -> u64 {
+        autoreleasepool(|_| unsafe {
+            let Some(pb) = general() else { return 0 };
+            let n: isize = msg_send![&*pb, changeCount];
+            n as u64
+        })
+    }
+
+    pub fn save(_: &mut arboard::Clipboard) -> Option<Saved> {
+        autoreleasepool(|_| unsafe { read(&*general()?) })
+    }
+
+    pub fn restore(_: &mut arboard::Clipboard, saved: Saved) {
+        autoreleasepool(|_| unsafe {
+            if let Some(pb) = general() {
+                write(&pb, &saved);
+            }
+        })
+    }
+
+    /// `None` if there are items but nothing in them could be read (then nothing is restored).
+    pub(super) unsafe fn read(pb: &AnyObject) -> Option<Saved> {
+        let items: Option<Retained<AnyObject>> = msg_send![pb, pasteboardItems];
+        let items = items?;
+        let n: usize = msg_send![&*items, count];
+        let mut out = Saved::new();
+        for i in 0..n {
+            let item: Retained<AnyObject> = msg_send![&*items, objectAtIndex: i];
+            let types: Retained<AnyObject> = msg_send![&*item, types];
+            let count: usize = msg_send![&*types, count];
+            let mut entry = Vec::new();
+            for j in 0..count {
+                let t: Retained<NSString> = msg_send![&*types, objectAtIndex: j];
+                let data: Option<Retained<AnyObject>> = msg_send![&*item, dataForType: &*t];
+                let Some(data) = data else { continue };
+                let len: usize = msg_send![&*data, length];
+                let ptr: *const c_void = msg_send![&*data, bytes];
+                let bytes = if len == 0 || ptr.is_null() { Vec::new() } else { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() };
+                entry.push((t.to_string(), bytes));
+            }
+            if !entry.is_empty() {
+                out.push(entry);
+            }
+        }
+        (n == 0 || !out.is_empty()).then_some(out)
+    }
+
+    pub(super) unsafe fn write(pb: &AnyObject, saved: &Saved) {
+        let _: isize = msg_send![pb, clearContents];
+        if saved.is_empty() {
+            return;
+        }
+        let items: Retained<AnyObject> = msg_send![class!(NSMutableArray), array];
+        for entry in saved {
+            let item: Retained<AnyObject> = msg_send![class!(NSPasteboardItem), new];
+            for (t, bytes) in entry {
+                let data: Retained<AnyObject> = msg_send![class!(NSData), dataWithBytes: bytes.as_ptr() as *const c_void, length: bytes.len()];
+                let _: bool = msg_send![&*item, setData: &*data, forType: &*NSString::from_str(t)];
+            }
+            let _: () = msg_send![&*items, addObject: &*item];
+        }
+        let _: bool = msg_send![pb, writeObjects: &*items];
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod clip {
+    pub enum Saved {
+        Text(String),
+        Image(arboard::ImageData<'static>),
+    }
+
+    #[cfg(windows)]
+    pub fn stamp(_: &mut arboard::Clipboard) -> u64 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetClipboardSequenceNumber() -> u32;
+        }
+        unsafe { GetClipboardSequenceNumber() as u64 }
+    }
+
+    #[cfg(not(windows))]
+    pub fn stamp(cb: &mut arboard::Clipboard) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cb.get_text().ok().hash(&mut h);
+        h.finish()
+    }
+
+    pub fn save(cb: &mut arboard::Clipboard) -> Option<Saved> {
+        match cb.get_text() {
+            Ok(t) => Some(Saved::Text(t)),
+            Err(_) => cb.get_image().ok().map(Saved::Image),
+        }
+    }
+
+    pub fn restore(cb: &mut arboard::Clipboard, saved: Saved) {
+        let _ = match saved {
+            Saved::Text(t) => super::with_retry(|| cb.set_text(t.clone())),
+            Saved::Image(i) => super::with_retry(|| cb.set_image(i.clone())),
+        };
+    }
+}
+
+/// Shift, Control or Option among a CGEventFlags value (Command is what paste uses anyway).
+#[cfg(any(target_os = "macos", test))]
+fn other_modifiers_held(flags: u64) -> bool {
+    const SHIFT: u64 = 0x2_0000;
+    const CONTROL: u64 = 0x4_0000;
+    const OPTION: u64 = 0x8_0000;
+    flags & (SHIFT | CONTROL | OPTION) != 0
+}
+
+/// The shortcut (Option+Space) may still be held. The keystroke carries only the Command flag
+/// (enigo sets its events' flags explicitly), but some apps look at the keyboard itself, so give
+/// the keys a moment to come up.
+#[cfg(target_os = "macos")]
+fn wait_for_modifiers() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state: i32) -> u64;
+    }
+    const HID_SYSTEM_STATE: i32 = 1; // the physical keyboard
+    let _ = poll(Duration::from_millis(400), Duration::from_millis(15), || {
+        (!other_modifiers_held(unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) })).then_some(())
+    });
+}
+
 fn press_paste() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    wait_for_modifiers();
     let mut e = Enigo::new(&Settings::default()).map_err(|e| format!("Keyboard access unavailable: {e}"))?;
     #[cfg(target_os = "macos")]
     let (modifier, v) = (Key::Meta, Key::Other(9)); // kVK_ANSI_V: layout-independent, no main-thread lookups
@@ -136,10 +334,100 @@ pub fn open_privacy_pane(which: &str) {
     let _ = which;
 }
 
+/// What the accessibility tree says has the keyboard.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+enum Focus {
+    /// The app answered: nothing is focused.
+    Nothing,
+    /// No answer (busy app, tree not built).
+    Unreadable,
+    Element { role: String, editable: Option<bool>, selection_settable: bool },
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AppKind {
+    Finder,
+    /// Browser, Electron/Chromium or Catalyst: their trees are late or approximate.
+    Web,
+    Native,
+}
+
+/// Some(false) only when there is certainly nowhere to type: the Finder (desktop, file list) or a
+/// native app with a control such as a button focused. Anything doubtful is None, which pastes.
+#[cfg(any(target_os = "macos", test))]
+fn verdict(app: AppKind, focus: &Focus) -> Option<bool> {
+    const TEXT: [&str; 4] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"];
+    // not lists, tables or cells: pasting into a spreadsheet's selected cell works
+    const CONTROLS: [&str; 9] = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXImage", "AXMenuItem", "AXLink", "AXSlider",
+    ];
+    let nowhere = (app != AppKind::Web).then_some(false);
+    match focus {
+        Focus::Nothing if app == AppKind::Finder => Some(false),
+        Focus::Nothing | Focus::Unreadable => None,
+        Focus::Element { role, editable, selection_settable } => {
+            if *editable == Some(true) {
+                Some(true)
+            } else if TEXT.contains(&role.as_str()) {
+                if *editable == Some(false) { nowhere } else { Some(true) }
+            } else if *selection_settable {
+                Some(true)
+            } else if app == AppKind::Finder || CONTROLS.contains(&role.as_str()) {
+                nowhere
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `bundle` is the app's folder ("/Applications/Slack.app").
+#[cfg(any(target_os = "macos", test))]
+fn app_kind(id: &str, bundle: &std::path::Path) -> AppKind {
+    if id.eq_ignore_ascii_case("com.apple.finder") {
+        return AppKind::Finder;
+    }
+    let frameworks = bundle.join("Contents/Frameworks");
+    let web = id.is_empty()
+        || crate::apps::is_browser(id)
+        || id.starts_with("com.apple.Safari.WebApp")
+        || id == "com.apple.MobileSMS"
+        || ["Electron Framework.framework", "Chromium Embedded Framework.framework"].iter().any(|f| frameworks.join(f).exists())
+        // iPad apps running on the Mac (Catalyst) declare a device family
+        || std::fs::read(bundle.join("Contents/Info.plist")).is_ok_and(|b| b.windows(14).any(|w| w == b"UIDeviceFamily"));
+    if web { AppKind::Web } else { AppKind::Native }
+}
+
+/// Electron apps (Slack, VS Code, Claude…) only build their accessibility tree when asked. True the
+/// first time a process is asked, when the tree may not be there yet. (The call's result is not
+/// used: Electron can report "unsupported" and still do it.)
+#[cfg(target_os = "macos")]
+pub(crate) fn ask_for_tree(app: core_foundation::base::CFTypeRef, pid: i32) -> bool {
+    use core_foundation::base::{CFTypeRef, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::string::{CFString, CFStringRef};
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFStringRef, value: CFTypeRef) -> i32;
+    }
+    static ASKED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let flag = CFString::new("AXManualAccessibility");
+    unsafe {
+        let _ = AXUIElementSetAttributeValue(app, flag.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !asked.contains(&pid);
+    if first {
+        asked.push(pid);
+    }
+    first
+}
+
 /// Is there somewhere to type? Checked right before pasting.
-/// Some(true): a text field has focus. Some(false): clearly nowhere to type (nothing focused, the
-/// desktop, a button/list...). None: can't tell. Errs toward pasting, and the dictation stays on
-/// the clipboard either way, so a wrong guess never loses text.
+/// Some(true): a text field has focus. Some(false): certainly nowhere to type. None: can't tell
+/// (paste as usual).
 #[cfg(target_os = "macos")]
 pub fn focused_accepts_text() -> Option<bool> {
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -154,7 +442,6 @@ pub fn focused_accepts_text() -> Option<bool> {
     extern "C" {
         fn AXUIElementCreateSystemWide() -> CFTypeRef;
         fn AXUIElementCopyAttributeValue(el: CFTypeRef, attr: CFStringRef, out: *mut CFTypeRef) -> AXError;
-        fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
         fn AXUIElementIsAttributeSettable(el: CFTypeRef, attr: CFStringRef, settable: *mut u8) -> AXError;
         fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> AXError;
         fn AXUIElementGetPid(el: CFTypeRef, pid: *mut i32) -> AXError;
@@ -169,8 +456,34 @@ pub fn focused_accepts_text() -> Option<bool> {
             Err(err)
         }
     }
-    unsafe fn string_attr(el: CFTypeRef, name: &str) -> String {
-        copy_attr(el, name).ok().and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default()
+    unsafe fn read_focus(app: CFTypeRef) -> Focus {
+        let el = match copy_attr(app, "AXFocusedUIElement") {
+            Ok(e) => e,
+            Err(AX_NO_VALUE) => return Focus::Nothing,
+            Err(_) => return Focus::Unreadable,
+        };
+        let r = el.as_CFTypeRef();
+        AXUIElementSetMessagingTimeout(r, 0.25);
+        let role = copy_attr(r, "AXRole").ok().and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
+        let editable = copy_attr(r, "AXEditable").ok().and_then(|v| v.downcast::<CFBoolean>()).map(bool::from);
+        let range = CFString::new("AXSelectedTextRange");
+        let mut settable: u8 = 0;
+        let selection_settable = AXUIElementIsAttributeSettable(r, range.as_concrete_TypeRef(), &mut settable) == AX_OK && settable != 0;
+        Focus::Element { role, editable, selection_settable }
+    }
+    fn kind_of(pid: i32) -> AppKind {
+        use objc2::msg_send;
+        use objc2::rc::{autoreleasepool, Retained};
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSString;
+        autoreleasepool(|_| unsafe {
+            let Some(app) = focus::running_app(pid) else { return AppKind::Web };
+            let id: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+            let url: Option<Retained<AnyObject>> = msg_send![&*app, bundleURL];
+            let path: Option<Retained<NSString>> = url.and_then(|u| msg_send![&*u, path]);
+            let path = path.map(|s| s.to_string()).unwrap_or_default();
+            app_kind(&id.map(|s| s.to_string()).unwrap_or_default(), std::path::Path::new(&path))
+        })
     }
 
     unsafe {
@@ -187,39 +500,26 @@ pub fn focused_accepts_text() -> Option<bool> {
         if AXUIElementGetPid(app_r, &mut pid) != AX_OK || pid == std::process::id() as i32 {
             return None;
         }
-        // Electron apps (Slack, VS Code…) only build their accessibility tree when asked
-        let flag = CFString::new("AXManualAccessibility");
-        let _ = AXUIElementSetAttributeValue(app_r, flag.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
-        let app_name = string_attr(app_r, "AXTitle");
-
-        let el = match copy_attr(app_r, "AXFocusedUIElement") {
-            Ok(e) => e,
-            Err(AX_NO_VALUE) => return Some(false),
-            Err(_) => return None,
-        };
-        let r = el.as_CFTypeRef();
-        AXUIElementSetMessagingTimeout(r, 0.25);
-        let role = string_attr(r, "AXRole");
-        let editable = copy_attr(r, "AXEditable").ok().and_then(|v| v.downcast::<CFBoolean>()).map(bool::from);
-        if editable == Some(true) {
+        let first = ask_for_tree(app_r, pid);
+        let mut focus = read_focus(app_r);
+        if verdict(AppKind::Native, &focus) == Some(true) {
             return Some(true);
         }
-        if matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
-            return Some(editable != Some(false));
+        let kind = kind_of(pid);
+        // A tree that was only just asked for may still be building: before saying "nowhere to
+        // type" (or giving up on an app not recognised as Electron), look again for a moment.
+        // Web apps get None either way, which pastes, so there is nothing to wait for.
+        let doubtful = verdict(kind, &focus) == Some(false) || matches!(focus, Focus::Unreadable);
+        if first && kind == AppKind::Native && doubtful {
+            let found = poll(Duration::from_millis(400), Duration::from_millis(40), || {
+                focus = read_focus(app_r);
+                (verdict(kind, &focus) == Some(true)).then_some(())
+            });
+            if found.is_some() {
+                return Some(true);
+            }
         }
-        let range = CFString::new("AXSelectedTextRange");
-        let mut settable: u8 = 0;
-        if AXUIElementIsAttributeSettable(r, range.as_concrete_TypeRef(), &mut settable) == AX_OK && settable != 0 {
-            return Some(true);
-        }
-        const NOT_TEXT: [&str; 14] = [
-            "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXImage", "AXList",
-            "AXOutline", "AXTable", "AXRow", "AXCell", "AXMenuItem", "AXLink", "AXSlider",
-        ];
-        if NOT_TEXT.contains(&role.as_str()) || (app_name == "Finder" && role != "AXTextField") {
-            return Some(false);
-        }
-        None
+        verdict(kind, &focus)
     }
 }
 
@@ -254,4 +554,251 @@ pub fn focused_accepts_text() -> Option<bool> {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn focused_accepts_text() -> Option<bool> {
     None
+}
+
+/// Tries `f` now and then every `step` until it gives a value or `budget` has passed.
+pub(crate) fn poll<T>(budget: Duration, step: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if start.elapsed() >= budget {
+            return None;
+        }
+        std::thread::sleep(step);
+    }
+}
+
+/// Brings the app the dictation began in back to the front, if the user (or a popup) moved away
+/// while it was being written. True if it is in front now (or the target is unknown: paste as
+/// usual); false if it has quit or wouldn't come forward within ~700 ms.
+pub fn refocus(target: &crate::apps::Frontmost) -> bool {
+    if target.pid <= 0 {
+        return true;
+    }
+    focus::refocus(target)
+}
+
+const REFOCUS_BUDGET: Duration = Duration::from_millis(700);
+const REFOCUS_STEP: Duration = Duration::from_millis(20);
+/// After switching, the app needs a moment to give its window the keyboard again.
+const REFOCUS_SETTLE: Duration = Duration::from_millis(60);
+
+#[cfg(target_os = "macos")]
+mod focus {
+    use super::{poll, REFOCUS_BUDGET, REFOCUS_SETTLE, REFOCUS_STEP};
+    use core_foundation::base::{CFType, CFTypeRef, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::string::{CFString, CFStringRef};
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFStringRef, value: CFTypeRef) -> i32;
+        fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> i32;
+    }
+
+    pub(super) fn front_pid() -> i32 {
+        // the same sources the take's own app was found with, so the two can't disagree
+        autoreleasepool(|_| crate::apps::front_pid().unwrap_or(0))
+    }
+
+    pub(super) fn running_app(pid: i32) -> Option<Retained<AnyObject>> {
+        unsafe { msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid] }
+    }
+
+    pub fn refocus(target: &crate::apps::Frontmost) -> bool {
+        autoreleasepool(|_| {
+            let pid = target.pid;
+            let Some(app) = running_app(pid) else { return false };
+            let quit: bool = unsafe { msg_send![&*app, isTerminated] };
+            if quit {
+                return false;
+            }
+            if front_pid() == pid {
+                return true;
+            }
+            unsafe {
+                let ptr = AXUIElementCreateApplication(pid);
+                if !ptr.is_null() {
+                    let ax = CFType::wrap_under_create_rule(ptr);
+                    AXUIElementSetMessagingTimeout(ax.as_CFTypeRef(), 0.25);
+                    let front = CFString::new("AXFrontmost");
+                    let _ = AXUIElementSetAttributeValue(ax.as_CFTypeRef(), front.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
+                }
+                // NSApplicationActivateIgnoringOtherApps; newer macOS may refuse this from a background app
+                let _: bool = msg_send![&*app, activateWithOptions: 2usize];
+            }
+            let front = poll(REFOCUS_BUDGET, REFOCUS_STEP, || (front_pid() == pid).then_some(())).is_some();
+            if front {
+                std::thread::sleep(REFOCUS_SETTLE);
+            }
+            front
+        })
+    }
+}
+
+#[cfg(windows)]
+mod focus {
+    use super::{poll, REFOCUS_BUDGET, REFOCUS_SETTLE, REFOCUS_STEP};
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow,
+        SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    };
+
+    pub fn refocus(target: &crate::apps::Frontmost) -> bool {
+        let hwnd = target.window as windows_sys::Win32::Foundation::HWND;
+        if hwnd.is_null() {
+            return true;
+        }
+        unsafe {
+            // window handles are reused, so it must still belong to the same process
+            let mut pid = 0u32;
+            if IsWindow(hwnd) == 0 || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid != target.pid as u32 {
+                return false;
+            }
+            if GetForegroundWindow() == hwnd {
+                return true;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            // Windows only lets the thread that owns the input hand the foreground over, so share
+            // its input queue for the call. Never with a hung window: that would hang us too.
+            let fg = GetForegroundWindow();
+            let me = GetCurrentThreadId();
+            let other = if fg.is_null() || IsHungAppWindow(fg) != 0 { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+            let attached = other != 0 && other != me && AttachThreadInput(me, other, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(me, other, 0);
+            }
+            let front = poll(REFOCUS_BUDGET, REFOCUS_STEP, || (GetForegroundWindow() == hwnd).then_some(())).is_some();
+            if front {
+                std::thread::sleep(REFOCUS_SETTLE);
+            }
+            front
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+mod focus {
+    pub fn refocus(_: &crate::apps::Frontmost) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn el(role: &str, editable: Option<bool>, selection_settable: bool) -> Focus {
+        Focus::Element { role: role.into(), editable, selection_settable }
+    }
+
+    #[test]
+    fn nowhere_to_type_only_when_certain() {
+        use AppKind::{Finder, Native, Web};
+        // text goes in
+        for app in [Finder, Web, Native] {
+            assert_eq!(verdict(app, &el("AXTextArea", None, false)), Some(true));
+            assert_eq!(verdict(app, &el("AXGroup", Some(true), false)), Some(true));
+            assert_eq!(verdict(app, &el("AXWebArea", None, true)), Some(true));
+            assert_eq!(verdict(app, &Focus::Unreadable), None);
+        }
+        // certain
+        assert_eq!(verdict(Finder, &Focus::Nothing), Some(false));
+        assert_eq!(verdict(Finder, &el("AXList", None, false)), Some(false));
+        assert_eq!(verdict(Native, &el("AXButton", None, false)), Some(false));
+        // doubtful: paste
+        assert_eq!(verdict(Web, &el("AXButton", None, false)), None);
+        assert_eq!(verdict(Web, &el("AXTextField", Some(false), false)), None);
+        assert_eq!(verdict(Web, &Focus::Nothing), None);
+        assert_eq!(verdict(Native, &Focus::Nothing), None);
+        assert_eq!(verdict(Native, &el("AXCell", None, false)), None);
+        assert_eq!(verdict(Native, &el("AXGroup", None, false)), None);
+    }
+
+    #[test]
+    fn web_apps_are_recognised() {
+        let none = Path::new("/nonexistent.app");
+        assert_eq!(app_kind("com.apple.finder", none), AppKind::Finder);
+        assert_eq!(app_kind("com.google.Chrome", none), AppKind::Web);
+        assert_eq!(app_kind("com.apple.MobileSMS", none), AppKind::Web);
+        assert_eq!(app_kind("", none), AppKind::Web);
+        assert_eq!(app_kind("com.apple.TextEdit", none), AppKind::Native);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Contents/Frameworks/Electron Framework.framework")).unwrap();
+        assert_eq!(app_kind("com.example.chat", dir.path()), AppKind::Web);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Contents")).unwrap();
+        std::fs::write(dir.path().join("Contents/Info.plist"), "<key>UIDeviceFamily</key>").unwrap();
+        assert_eq!(app_kind("com.example.ipad", dir.path()), AppKind::Web);
+    }
+
+    #[test]
+    fn held_modifiers() {
+        assert!(!other_modifiers_held(0));
+        assert!(!other_modifiers_held(0x10_0000 | 0x100)); // Command, non-coalesced
+        assert!(other_modifiers_held(0x8_0000)); // Option
+        assert!(other_modifiers_held(0x2_0000 | 0x10_0000));
+        assert!(other_modifiers_held(0x4_0000));
+    }
+
+    #[test]
+    fn restores_only_an_untouched_clipboard() {
+        assert!(untouched(7, 7));
+        assert!(!untouched(7, 8));
+    }
+
+    #[test]
+    fn polling_is_bounded() {
+        let mut n = 0;
+        assert_eq!(poll(Duration::from_secs(1), Duration::from_millis(1), || { n += 1; (n == 3).then_some(n) }), Some(3));
+        assert_eq!(poll(Duration::ZERO, Duration::from_millis(1), || None::<()>), None);
+        let t = Instant::now();
+        assert_eq!(poll(Duration::from_millis(30), Duration::from_millis(5), || None::<()>), None);
+        assert!(t.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn unknown_target_is_left_alone() {
+        assert!(refocus(&crate::apps::Frontmost::default()));
+    }
+
+    /// Uses a private pasteboard, never the user's clipboard.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pasteboard_keeps_every_item_and_type() {
+        use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        unsafe {
+            let pb: Retained<AnyObject> = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            let saved: clip::Saved = vec![
+                vec![("public.utf8-plain-text".into(), b"hello".to_vec()), ("public.png".into(), vec![0x89, b'P', 0, 255])],
+                vec![("public.utf8-plain-text".into(), b"second".to_vec())],
+            ];
+            clip::write(&pb, &saved);
+            let back = clip::read(&pb).expect("readable");
+            assert_eq!(back.len(), 2);
+            for (want, got) in saved.iter().zip(&back) {
+                for pair in want {
+                    assert!(got.contains(pair), "lost {}", pair.0);
+                }
+            }
+            clip::write(&pb, &Vec::new());
+            assert_eq!(clip::read(&pb), Some(Vec::new()));
+            let _: () = msg_send![&*pb, releaseGlobally];
+        }
+    }
 }
