@@ -125,3 +125,21 @@ test('nothing dictated (or shown in the pill) reaches the log through ui_report'
   assert.ok(reports.every(r => r.data.chars === 'zebra secret words'.length));
   assert.doesNotMatch(JSON.stringify(reports), /zebra|secret|quokka/);
 });
+
+test('the waves keep drawing in every listening state, with and without an app label', () => {
+  const ui = boot(), bad = [];
+  let frames = [], drawn = 0;
+  // a real canvas throws on NaN, and that would end the animation loop
+  ui.w.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: (_, k) => (...a) => {
+    if (k === 'createLinearGradient') { drawn++; if (!a.every(Number.isFinite)) bad.push(a); }
+    return { addColorStop() {} };
+  } });
+  ui.w.requestAnimationFrame = fn => frames.push(fn);
+  ui.w.eval(`(() => { ${readFileSync(new URL('overlay.js', UI), 'utf8')} })()`);
+  for (const p of [{}, { hands_free: true }, { hands_free: true, detail: 'Email · Mail' }]) {
+    ui.phase('listening', p);
+    for (let i = 1; i < 20; i++) { const f = frames; frames = []; f.forEach(fn => fn(1000 + i * 16)); }
+  }
+  assert.ok(drawn > 0, 'nothing was drawn');
+  assert.deepEqual(bad, []);
+});

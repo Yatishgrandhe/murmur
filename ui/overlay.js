@@ -183,8 +183,10 @@ function frame(now) {
     const time = now / 1000;
     // while listening the waves run between what's left of the timer (dot, lock, app) and the timer
     const lead = mode === 'listen' ? timerEl?.previousElementSibling : null;
-    const left = lead ? (lead.offsetLeft + lead.offsetWidth + 5) * d : 0;
-    const right = lead ? Math.max(0, W - (timerEl.offsetLeft - 6) * d) : 0;
+    // (by rectangle: the lock is an SVG, which has no offsetLeft, and NaN here would end this loop)
+    const px = lead ? pill.getBoundingClientRect().left : 0;
+    const left = lead ? (lead.getBoundingClientRect().right - px + 5) * d : 0;
+    const right = lead ? Math.max(0, W - (timerEl.getBoundingClientRect().left - px - 6) * d) : 0;
     const span = Math.max(0, W - left - right);
     const amp = (mode === 'think' ? .10 + .06 * Math.sin(time * 3) : .08 + level * .92) * energy;
     ctx.globalCompositeOperation = 'lighter';

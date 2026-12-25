@@ -238,8 +238,9 @@ def run_scenario(name, sc, a, out):
         front_after = front_app()
         if paste and doc:
             for _ in range(20):  # TextEdit autosaves a little after a change
-                if os.path.getsize(doc):
-                    break
+                with open(doc, encoding="utf-8", errors="replace") as f:
+                    if all(w in f.read().lower() for w in sc["words"]):
+                        break
                 time.sleep(1)
     finally:
         if saved is not None and clipboard_get() != saved:
