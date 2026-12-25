@@ -872,7 +872,11 @@ mod eos_tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         tx.send(vec![0.3; 528]).unwrap();
         drop(tx);
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        // the level must die away once the sender is gone (however slow the machine's ticks are)
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 10 && !(levels.lock().unwrap().len() > 8 && *levels.lock().unwrap().last().unwrap() < 0.3) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let out = rec.finish().unwrap();
         assert_eq!(out, [vec![0.1; 100], vec![0.2; 528], vec![0.3; 528]].concat());
         let levels = levels.lock().unwrap();
