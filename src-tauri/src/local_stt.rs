@@ -1,13 +1,14 @@
 //! On-device speech-to-text with the Whisper model that ships inside the installer
-//! (tiny.en, q5_1 quantized, 32 MB), run by whisper.cpp: Metal on Apple Silicon, CPU on Windows.
+//! (small.en, q5_1 quantized, 190 MB), run by whisper.cpp: Metal on Apple Silicon, CPU on Windows.
 //! Free, offline, and nothing leaves the computer.
 //!
 //! Speed: the model is loaded and run once at launch (so the first dictation doesn't pay for
-//! loading or GPU warm-up) and silence is trimmed first.
+//! loading or GPU warm-up), silence is trimmed first and the encoder window is sized to the clip.
 //!
-//! Accuracy (see `Tuning::default`): the full 30 s encoder window and temperature fallback keep
-//! tiny.en from looping ("Okay sounds good. Okay sounds good. …"), output is capped by speech
-//! length, and any repeated phrase that slips through is collapsed.
+//! Accuracy (see `Tuning::default`): long takes are cut at pauses into pieces Whisper can read in
+//! one go (handed over whole, it silently lost parts of anything over 30 s), temperature fallback
+//! and a cap on output by speech length stop it looping, and any repeated phrase that slips
+//! through is collapsed.
 
 use crate::vad;
 use parking_lot::Mutex;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-pub const MODEL_FILE: &str = "ggml-tiny.en-q5_1.bin";
+pub const MODEL_FILE: &str = "ggml-small.en-q5_1.bin";
 const RATE: usize = 16_000;
 
 static PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -30,6 +31,10 @@ pub fn init(resource_dir: Option<PathBuf>) {
         resource_dir.as_ref().map(|d| d.join("resources").join(MODEL_FILE)),
         Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join(MODEL_FILE)),
     ];
+    #[cfg(test)]
+    if let Some(p) = std::env::var_os("MURMUR_MODEL") {
+        let _ = PATH.set(PathBuf::from(p));
+    }
     if let Some(p) = candidates.into_iter().flatten().find(|p| p.is_file()) {
         let _ = PATH.set(p);
     }
@@ -43,6 +48,10 @@ pub fn model_path() -> Option<&'static PathBuf> {
 }
 
 fn threads() -> i32 {
+    #[cfg(test)]
+    if let Some(n) = std::env::var("MURMUR_THREADS").ok().and_then(|v| v.parse().ok()) {
+        return n;
+    }
     std::thread::available_parallelism().map(|n| n.get().clamp(2, 8) as i32).unwrap_or(4)
 }
 
@@ -54,6 +63,8 @@ pub struct Tuning {
     pub beam: i32,
     /// Size the encoder window to the clip (faster) instead of Whisper's full 30 s window.
     pub scaled_ctx: bool,
+    /// Smallest sized window, in encoder positions (50 = 1 s, 1500 = the full 30 s).
+    pub ctx_min: i32,
     /// Pass the Dictionary to the model as an initial prompt.
     pub prompt: bool,
     /// Temperature fallback step (0 = single pass).
@@ -68,15 +79,19 @@ pub struct Tuning {
     pub max_tok_per_s: f32,
     /// Collapse a phrase repeated back to back ("send it. send it. send it.") to one copy.
     pub dedupe: bool,
+    /// Longer takes are cut at pauses into pieces of at most this many seconds (0 = never).
+    pub chunk_s: f32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
-        // Measured on a 46-clip set (clean / noisy / mid-sentence pause), tiny.en q5_1:
-        // the old settings (clip-sized encoder window, no temperature fallback) looped on ~1 in 5
-        // clips, repeating the sentence up to the token limit: 1,685 inserted words, 392% WER.
-        // Full window + fallback + token cap + loop collapse: 9 insertions, 23% WER, p90 0.24 s.
-        Tuning { beam: 0, scaled_ctx: false, prompt: true, temperature_inc: 0.2, entropy_thold: 2.4, logprob_thold: -1.0, no_speech_thold: 0.6, min_len: RATE * 6 / 5, max_tok_per_s: 5.0, dedupe: true }
+        // Measured on 191 clips, 34 min: LibriSpeech (clean / 10 and 5 dB noise / very quiet /
+        // pauses of 2 to 35 s / takes of 33 s to 3 min) plus synthetic dictation. Word error rate:
+        // tiny.en 17.2%, base.en 12.7%, small.en 8.7% (large-v3-turbo, too big to ship, 6.2%).
+        // A window sized to the clip with a floor of 768 scores as the full 30 s window does and
+        // takes about half the time; a floor of 256 makes short clips worse. Beam 5 gains
+        // nothing over greedy. Temperature fallback + token cap + loop collapse stop repetition.
+        Tuning { beam: 0, scaled_ctx: true, ctx_min: 768, prompt: true, temperature_inc: 0.2, entropy_thold: 2.4, logprob_thold: -1.0, no_speech_thold: 0.6, min_len: RATE * 6 / 5, max_tok_per_s: 5.0, dedupe: true, chunk_s: 28.0 }
     }
 }
 
@@ -89,6 +104,7 @@ impl Tuning {
             match k.trim() {
                 "beam" => t.beam = v.parse().unwrap_or(t.beam),
                 "ctx" => t.scaled_ctx = v != "full",
+                "ctxmin" => t.ctx_min = v.parse().unwrap_or(t.ctx_min),
                 "prompt" => t.prompt = v != "off",
                 "tinc" => t.temperature_inc = v.parse().unwrap_or(t.temperature_inc),
                 "ent" => t.entropy_thold = v.parse().unwrap_or(t.entropy_thold),
@@ -97,6 +113,7 @@ impl Tuning {
                 "min" => t.min_len = (v.parse::<f32>().unwrap_or(1.2) * RATE as f32) as usize,
                 "maxtok" => t.max_tok_per_s = v.parse().unwrap_or(t.max_tok_per_s),
                 "dedupe" => t.dedupe = v != "off",
+                "chunk" => t.chunk_s = v.parse().unwrap_or(t.chunk_s),
                 _ => {}
             }
         }
@@ -146,7 +163,14 @@ fn load() -> Result<(), String> {
         whisper_rs::install_logging_hooks();
     }
     let t = std::time::Instant::now();
-    let ctx = WhisperContext::new_with_params(path, WhisperContextParameters::default()).map_err(|e| {
+    #[allow(unused_mut)]
+    let mut cp = WhisperContextParameters::default();
+    // the eval can turn the GPU off, to stand in for a computer without one
+    #[cfg(test)]
+    if std::env::var_os("MURMUR_CPU").is_some() {
+        cp.use_gpu(false);
+    }
+    let ctx = WhisperContext::new_with_params(path, cp).map_err(|e| {
         let m = format!("Couldn't load the speech model: {e}");
         *LOAD_ERR.lock() = Some(m.clone());
         m
@@ -177,7 +201,7 @@ pub fn detail() -> String {
     if PATH.get().is_none() {
         return "The speech model is missing from this install. Reinstall Murmur.".into();
     }
-    "Whisper tiny.en on this computer".into()
+    "Whisper small.en on this computer".into()
 }
 
 /// Collapses a run of the same phrase (2+ words, repeated back to back) into one copy: the
@@ -225,9 +249,9 @@ fn initial_prompt(vocab: &[String]) -> String {
 
 /// Encoder context for a clip: Whisper uses 50 positions per second of audio. A little headroom
 /// keeps accuracy; the full window is 1500 (30 s).
-fn audio_ctx(samples: usize) -> i32 {
+fn audio_ctx(samples: usize, min: i32) -> i32 {
     let secs = samples as f32 / RATE as f32;
-    ((secs * 50.0).ceil() as i32 + 64).clamp(256, 1500)
+    ((secs * 50.0).ceil() as i32 + 64).clamp(min.clamp(1, 1500), 1500)
 }
 
 /// Transcribes a finished 16 kHz recording on this computer. Returns "" when nothing was said.
@@ -236,12 +260,12 @@ pub fn transcribe(audio: &[f32], vocab: &[String]) -> Result<String, String> {
 }
 
 /// Wake-word check of one speech clip: a single decoding pass (no temperature-fallback retries,
-/// which can re-run decoding up to five times on noisy room speech) and a tight word cap. Measured
-/// on 72 clips (21 wake phrases + 15 other sentences, clean and with noise): same hits as the
-/// dictation settings (37/42, no false wakes), 92 ms instead of 105 ms per non-wake clip, and a
-/// bounded worst case. Not for dictation: there the retries are what stop repetition loops.
+/// which can re-run decoding up to five times on noisy room speech), a tight word cap and a
+/// smaller window. Measured with small.en on 72 clips (42 with the wake phrase, clean and noisy):
+/// 42 heard and about 50 ms a clip on an M5 Max, where the dictation settings heard 38. Not for
+/// dictation: there the retries are what stop repetition loops.
 pub fn transcribe_wake(audio: &[f32], vocab: &[String]) -> Result<String, String> {
-    let one_pass = Tuning { temperature_inc: 0.0, max_tok_per_s: 4.0, ..Tuning::default() };
+    let one_pass = Tuning { temperature_inc: 0.0, max_tok_per_s: 4.0, ctx_min: 512, ..Tuning::default() };
     transcribe_with(audio, vocab, &one_pass)
 }
 
@@ -249,10 +273,6 @@ pub fn transcribe_with(audio: &[f32], vocab: &[String], tune: &Tuning) -> Result
     let Some(t) = vad::trim_silence(audio) else { return Ok(String::new()) };
     load()?;
     let mut buf = t.audio;
-    // Whisper is unreliable on very short clips: pad to at least 1.2 s
-    if buf.len() < tune.min_len {
-        buf.resize(tune.min_len, 0.0);
-    }
     // quiet microphones: bring the peak up to a normal level (at most 20x)
     let peak = buf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     if peak > 0.0 && peak < 0.5 {
@@ -263,20 +283,42 @@ pub fn transcribe_with(audio: &[f32], vocab: &[String], tune: &Tuning) -> Result
     let g = CTX.lock();
     let ctx = g.as_ref().ok_or("The speech model didn't load")?;
     let mut state = ctx.create_state().map_err(|e| e.to_string())?;
-    state.full(params(&prompt, audio_ctx(buf.len()), tune, buf.len() as f32 / RATE as f32), &buf).map_err(|e| format!("Transcription failed: {e}"))?;
-    let mut text = String::new();
-    for i in 0..state.full_n_segments() {
-        if let Some(seg) = state.get_segment(i) {
-            if let Ok(s) = seg.to_str_lossy() {
-                text.push_str(&s);
+    // Whisper reads 30 s at a time and, over a longer take, loses whatever falls past where it
+    // stops in each window. So long takes go in piece by piece.
+    let max = if tune.chunk_s > 0.0 { (tune.chunk_s * RATE as f32) as usize } else { usize::MAX };
+    let pieces = vad::split_long(&buf, max);
+    let whole = pieces.len() == 1;
+    let mut out: Vec<String> = Vec::new();
+    for piece in pieces {
+        // a piece that is only a long pause has nothing to say
+        let voiced_ms = if whole { t.voiced_ms } else { vad::voiced_ms(piece) };
+        if voiced_ms < 160 {
+            continue;
+        }
+        // Whisper is unreliable on very short clips: pad to at least 1.2 s
+        let mut piece = piece.to_vec();
+        if piece.len() < tune.min_len {
+            piece.resize(tune.min_len, 0.0);
+        }
+        state.full(params(&prompt, audio_ctx(piece.len(), tune.ctx_min), tune, piece.len() as f32 / RATE as f32), &piece).map_err(|e| format!("Transcription failed: {e}"))?;
+        let mut text = String::new();
+        for i in 0..state.full_n_segments() {
+            if let Some(seg) = state.get_segment(i) {
+                if let Ok(s) = seg.to_str_lossy() {
+                    text.push_str(&s);
+                }
             }
         }
+        let text = if tune.dedupe { collapse_repeats(text.trim()) } else { text.trim().to_string() };
+        if vad::is_phantom(&text, voiced_ms) || (!prompt.is_empty() && text == prompt) || text.starts_with('[') || text.starts_with('(') {
+            continue;
+        }
+        out.push(text);
     }
-    let text = if tune.dedupe { collapse_repeats(text.trim()) } else { text.trim().to_string() };
-    if vad::is_phantom(&text, t.voiced_ms) || (!prompt.is_empty() && text == prompt) || text.starts_with('[') || text.starts_with('(') {
+    if out.is_empty() {
         return Ok(String::new());
     }
-    Ok(crate::stt::clean_transcript(&text))
+    Ok(crate::stt::clean_transcript(&out.join(" ")))
 }
 
 #[cfg(test)]
@@ -285,9 +327,10 @@ mod tests {
 
     #[test]
     fn context_scales_with_length() {
-        assert_eq!(audio_ctx(RATE), 256);
-        assert_eq!(audio_ctx(RATE * 10), 564);
-        assert_eq!(audio_ctx(RATE * 60), 1500);
+        let min = Tuning::default().ctx_min;
+        assert_eq!(audio_ctx(RATE, min), 768);
+        assert_eq!(audio_ctx(RATE * 20, min), 1064);
+        assert_eq!(audio_ctx(RATE * 60, min), 1500);
     }
 
     #[test]
@@ -307,6 +350,7 @@ mod tests {
 
 /// Accuracy eval: `MURMUR_EVAL=set.json MURMUR_TUNE="beam=5" MURMUR_VOCAB="A,B" cargo test --release
 /// --lib eval -- --ignored --nocapture` prints one JSON line per clip: {wav, hyp, ms}.
+/// `MURMUR_MODEL=other.bin` tries another model, `MURMUR_CPU=1 MURMUR_THREADS=4` runs without the GPU.
 #[cfg(test)]
 mod eval {
     #[test]
@@ -316,7 +360,9 @@ mod eval {
         let tune = super::Tuning::parse(&std::env::var("MURMUR_TUNE").unwrap_or_default());
         let vocab: Vec<String> = std::env::var("MURMUR_VOCAB").unwrap_or_default().split(',').filter(|w| !w.is_empty()).map(String::from).collect();
         super::init(None);
+        let t = std::time::Instant::now();
         super::load().unwrap();
+        println!("LOAD {}", t.elapsed().as_millis());
         let items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(set).unwrap()).unwrap();
         for it in items {
             let wav = it["wav"].as_str().unwrap();

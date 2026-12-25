@@ -105,7 +105,7 @@ function DefaultPage({ id, os }: { id: AppPage; os: OS }) {
           <div className="mapp-card mapp-rows">
             <div><dt>Talk</dt><dd><Keys keys={SHORTCUT[os]} /></dd></div>
             <div><dt>Cancel</dt><dd><Keys keys={['Esc']} /></dd></div>
-            <div><dt>Stop after a pause of</dt><dd>1 s</dd></div>
+            <div><dt>Stop after a pause of</dt><dd>3 s</dd></div>
           </div>
         </>
       );

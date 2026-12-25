@@ -26,8 +26,8 @@ fn usable(t: String) -> Option<String> {
 #[cfg(target_os = "macos")]
 mod platform {
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
-    use core_foundation::boolean::CFBoolean;
     use core_foundation::string::{CFString, CFStringRef};
+    use std::time::Duration;
 
     type AXError = i32;
     const AX_OK: AXError = 0;
@@ -36,7 +36,6 @@ mod platform {
     extern "C" {
         fn AXUIElementCreateSystemWide() -> CFTypeRef;
         fn AXUIElementCopyAttributeValue(el: CFTypeRef, attr: CFStringRef, out: *mut CFTypeRef) -> AXError;
-        fn AXUIElementSetAttributeValue(el: CFTypeRef, attr: CFStringRef, value: CFTypeRef) -> AXError;
         fn AXUIElementSetMessagingTimeout(el: CFTypeRef, seconds: f32) -> AXError;
         fn AXUIElementGetPid(el: CFTypeRef, pid: *mut i32) -> AXError;
     }
@@ -73,19 +72,25 @@ mod platform {
             if AXUIElementGetPid(app_r, &mut pid) != AX_OK || pid == std::process::id() as i32 {
                 return None;
             }
-            // Electron apps (Slack, VS Code…) only build their accessibility tree when asked
-            let flag = CFString::new("AXManualAccessibility");
-            let _ = AXUIElementSetAttributeValue(app_r, flag.as_concrete_TypeRef(), CFBoolean::true_value().as_CFTypeRef());
-            let el = copy_attr(app_r, "AXFocusedUIElement")?;
-            let r = el.as_CFTypeRef();
-            AXUIElementSetMessagingTimeout(r, 0.25);
-            let role = string_attr(r, "AXRole").unwrap_or_default();
-            let subrole = string_attr(r, "AXSubrole").unwrap_or_default();
-            if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
-                return None;
-            }
-            string_attr(r, "AXSelectedText")
+            // Electron apps only build their accessibility tree when asked; the first time, give it a
+            // moment. Kept short: recording starts after this.
+            let first = crate::paste::ask_for_tree(app_r, pid);
+            let budget = Duration::from_millis(if first { 50 } else { 0 });
+            crate::paste::poll(budget, Duration::from_millis(10), || read(app_r)).flatten()
         }
+    }
+
+    /// None: nothing readable yet. Some(None): readable, and nothing to edit (password field).
+    unsafe fn read(app: CFTypeRef) -> Option<Option<String>> {
+        let el = copy_attr(app, "AXFocusedUIElement")?;
+        let r = el.as_CFTypeRef();
+        AXUIElementSetMessagingTimeout(r, 0.25);
+        let role = string_attr(r, "AXRole").unwrap_or_default();
+        let subrole = string_attr(r, "AXSubrole").unwrap_or_default();
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
+            return Some(None);
+        }
+        string_attr(r, "AXSelectedText").map(Some)
     }
 }
 

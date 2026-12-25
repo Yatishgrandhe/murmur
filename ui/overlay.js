@@ -11,11 +11,37 @@ let startedAt = 0, timerEl = null, hideTimer = null, handsFree = false;
 let gen = 0;                                        // bumped on every render; stale timers check it and bail
 
 const setW = w => pill.style.setProperty('--w', w + 'px');
-// stop control: ends listening now (what was said is still written), or abandons transcribing/rewriting
-const STOP_BTN = '<button class="stop fade-in" id="stop" title="Stop (Esc cancels)" aria-label="Stop"><span></span></button>';
-function wireStop() {
-  const b = document.getElementById('stop');
-  if (b) b.onclick = e => { e.stopPropagation(); b.disabled = true; T?.core.invoke('stop_dictation').catch(() => {}); };
+// stop control: ends listening now (what was said is still written), or abandons transcribing/rewriting.
+// One element for the whole take, moved into each active phase's row.
+const stopBtn = document.createElement('button');
+stopBtn.type = 'button'; stopBtn.className = 'stop'; stopBtn.id = 'stop';
+stopBtn.innerHTML = '<svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="15" pathLength="100"/></svg><span></span>';
+const ring = stopBtn.querySelector('circle');
+// presses before this time are ignored: a double click, or a click meant for "stop listening" that
+// lands just after the take ended by itself, must not cancel the transcription that follows
+let stopBlockedUntil = 0;
+const blockStop = ms => { stopBlockedUntil = Math.max(stopBlockedUntil, performance.now() + ms); };
+function pressStop(e) {
+  e.preventDefault(); e.stopPropagation();
+  if (e.button > 0 || performance.now() < stopBlockedUntil) return;
+  blockStop(600);
+  stopBtn.disabled = true;
+  T?.core.invoke('stop_dictation').catch(() => { stopBtn.disabled = false; });
+}
+// pointerdown: the first press counts, even though this window never takes focus
+stopBtn.addEventListener('pointerdown', pressStop);
+stopBtn.onclick = e => { if (!e.detail) pressStop(e); };   // keyboard / assistive tech only
+function addStop(label) {
+  stopBtn.disabled = false;
+  stopBtn.title = label === 'Stop' ? 'Stop (Esc cancels)' : 'Cancel (Esc)';
+  stopBtn.setAttribute('aria-label', label);
+  row.appendChild(stopBtn);
+}
+// 0..1: how much of the quiet pause has passed (0 while speaking); at 1 the take ends by itself
+function setQuiet(q) {
+  const f = Number.isFinite(q) ? Math.min(1, Math.max(0, q)) : 0;
+  ring.style.strokeDashoffset = String(100 - f * 100);
+  ring.style.opacity = f > 0 ? '.9' : '0';
 }
 const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
@@ -52,26 +78,32 @@ const sparkSVG = `<svg class="spark" viewBox="0 0 24 24"><defs><linearGradient i
 function render(p) {
   gen++;
   row.classList.remove('shake');
+  if (p.phase !== 'listening') setQuiet(0);
+  if (mode === 'listen' && (p.phase === 'transcribing' || p.phase === 'rewriting')) blockStop(500);
   switch (p.phase) {
     case 'listening': {
       const fresh = mode !== 'listen';
       mode = 'listen';
-      if (fresh) startedAt = performance.now();
+      if (fresh) { startedAt = performance.now(); stopBlockedUntil = 0; setQuiet(0); }
+      const app = (p.detail || '').trim();   // where the text will go, e.g. "Email · Mail"
       handsFree = !!p.hands_free;
       // hands-free gets a small lock glyph next to the rec dot; the waves start after it (never underneath)
-      row.innerHTML = `<span class="rec"></span>${handsFree ? '<svg class="lock fade-in" viewBox="0 0 16 16" aria-label="Hands-free"><rect x="3.5" y="7" width="9" height="7" rx="2" fill="currentColor"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' : ''}<span class="timer" id="timer">0:00</span>${STOP_BTN}`;
+      row.innerHTML = `<span class="rec"></span>${handsFree ? '<svg class="lock fade-in" viewBox="0 0 16 16" aria-label="Hands-free"><rect x="3.5" y="7" width="9" height="7" rx="2" fill="currentColor"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' : ''}${app ? `<span class="app fade-in" title="${esc(app)}">${esc(app)}</span>` : ''}<span class="timer" id="timer">0:00</span>`;
       timerEl = document.getElementById('timer');
-      wireStop();
+      addStop('Stop');
       canvas.style.opacity = 1;
       aura.className = 'aura on';
-      show(handsFree ? 280 : 264);
+      // the pill grows by the app label's width, so the waves and timer keep their room
+      const label = row.querySelector('.app');
+      const extra = label ? Math.min(130, label.offsetWidth || Math.ceil(app.length * 6)) + 10 : 0;
+      show(Math.min(MAX_W, (handsFree ? 286 : 270) + extra));
       break;
     }
     case 'transcribing':
       mode = 'think'; target = 0;
       canvas.style.opacity = .55;
-      row.innerHTML = `<span class="orb"></span><span class="label shimmer fade-in">Transcribing</span>${STOP_BTN}`;
-      wireStop();
+      row.innerHTML = `<span class="orb"></span><span class="label shimmer fade-in">Transcribing</span>`;
+      addStop('Cancel');
       aura.className = 'aura on';
       show(fitWidth());
       break;
@@ -81,8 +113,8 @@ function render(p) {
       const d = p.detail || '', kind = d.startsWith('prompt:') ? 'prompt' : d.startsWith('edit:') ? 'edit' : '';
       const who = kind ? d.slice(kind.length + 1) : (d || 'AI');
       const what = kind === 'prompt' ? 'Writing prompt' : kind === 'edit' ? 'Editing selection' : 'Polishing';
-      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${what}</span><span class="sub fade-in">with ${esc(who)}</span>${STOP_BTN}`;
-      wireStop();
+      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${what}</span><span class="sub fade-in">with ${esc(who)}</span>`;
+      addStop('Cancel');
       show(fitWidth());
       break;
     case 'done': {
@@ -149,9 +181,11 @@ function frame(now) {
   ctx.clearRect(0, 0, W, H);
   if (energy > .01) {
     const time = now / 1000;
-    const left = mode === 'listen' ? (handsFree ? 54 : 30) * d : 0;   // leave room for the rec dot (+ lock)
-    const right = mode === 'listen' ? 84 * d : 0;          // and the timer + stop button
-    const span = W - left - right;
+    // while listening the waves run between what's left of the timer (dot, lock, app) and the timer
+    const lead = mode === 'listen' ? timerEl?.previousElementSibling : null;
+    const left = lead ? (lead.offsetLeft + lead.offsetWidth + 5) * d : 0;
+    const right = lead ? Math.max(0, W - (timerEl.offsetLeft - 6) * d) : 0;
+    const span = Math.max(0, W - left - right);
     const amp = (mode === 'think' ? .10 + .06 * Math.sin(time * 3) : .08 + level * .92) * energy;
     ctx.globalCompositeOperation = 'lighter';
     for (const r of ribbons) {
@@ -200,8 +234,9 @@ requestAnimationFrame(frame);
 const T = window.__TAURI__;
 const report = data => { try { T?.core.invoke('ui_report', { page: 'overlay', data }); } catch {} };
 window.addEventListener('error', e => report({ error: String(e.message) }));
-function inspect(phase) {
-  // what the user would actually see: pill geometry + how much of the wave canvas is lit
+function inspect({ phase, text }) {
+  // what the user would actually see: pill geometry + how much of the wave canvas is lit.
+  // This ends up in murmur.log, so never any words from the pill or the dictation: only a count.
   const r = pill.getBoundingClientRect(), cs = getComputedStyle(pill);
   let lit = 0;
   try {
@@ -210,11 +245,12 @@ function inspect(phase) {
     lit = +(lit / (px.length / 4)).toFixed(3);
   } catch {}
   report({ phase, pillWidth: Math.round(r.width), pillHeight: Math.round(r.height), opacity: +cs.opacity, waveCoverage: lit,
-    canvasOpacity: +getComputedStyle(canvas).opacity, text: row.innerText.trim().slice(0, 80), level: +level.toFixed(2), bodyBg: getComputedStyle(document.body).backgroundColor });
+    canvasOpacity: +getComputedStyle(canvas).opacity, chars: (text || '').length, level: +level.toFixed(2), bodyBg: getComputedStyle(document.body).backgroundColor });
 }
 if (T) {
-  T.event.listen('phase', e => { render(e.payload); setTimeout(() => inspect(e.payload.phase), 700); });
+  T.event.listen('phase', e => { render(e.payload); setTimeout(() => inspect(e.payload), 700); });
   T.event.listen('level', e => { target = e.payload; });
+  T.event.listen('quiet', e => { if (mode === 'listen') setQuiet(e.payload); });
   // backup dismiss from Rust (JS timers can be throttled while this window is in the background)
   T.event.listen('dismiss', () => {
     if (mode === 'listen' || mode === 'think') return;
@@ -225,7 +261,7 @@ if (T) {
 } else {
   // browser preview: simulate a session
   const demo = [['listening', 0], ['transcribing', 3800], ['rewriting', 4600], ['done', 5800]];
-  const loop = () => demo.forEach(([phase, at]) => setTimeout(() => render({ phase, detail: phase === 'rewriting' ? 'Claude' : null, text: 'Can you send me the report by Thursday? Thanks!' }), at));
+  const loop = () => demo.forEach(([phase, at]) => setTimeout(() => render({ phase, detail: phase === 'rewriting' ? 'Claude' : phase === 'listening' ? 'Email · Mail' : null, text: 'Can you send me the report by Thursday? Thanks!' }), at));
   loop(); setInterval(loop, 8000);
   setInterval(() => { target = mode === 'listen' ? Math.max(0, Math.min(1, .35 + Math.sin(performance.now() / 260) * .3 + (Math.random() - .5) * .5)) : 0; }, 70);
   document.body.style.background = '#2b2f3a';

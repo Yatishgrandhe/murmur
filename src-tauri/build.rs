@@ -2,7 +2,7 @@ fn main() {
     // The settings UI is plain files embedded at compile time: rebuild when any of them changes,
     // or an install from source can ship a stale copy of the page.
     println!("cargo:rerun-if-changed=../ui");
-    if !std::path::Path::new("resources/ggml-tiny.en-q5_1.bin").exists() {
+    if !std::path::Path::new("resources/ggml-small.en-q5_1.bin").exists() {
         panic!("The bundled speech model is missing. Run scripts/fetch-model.sh first.");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

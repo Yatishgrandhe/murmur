@@ -105,6 +105,38 @@ pub fn trim_silence(x: &[f32]) -> Option<Trimmed> {
     Some(Trimmed { audio: x[start..end].to_vec(), voiced_ms: n_voiced * 20 })
 }
 
+/// Cuts a long take into pieces of at most `max` samples, each cut in the middle of the quietest
+/// 400 ms of the last part of the piece (a breath or a pause), so no word is split. Nothing is
+/// dropped: the pieces joined are the input.
+pub fn split_long(x: &[f32], max: usize) -> Vec<&[f32]> {
+    const QUIET: usize = 20; // frames: 400 ms
+    let max = max.max(QUIET * FRAME * 4);
+    if x.len() <= max {
+        return vec![x];
+    }
+    let power: Vec<f32> = speech_band(x).chunks(FRAME).map(|f| f.iter().map(|s| s * s).sum::<f32>() / f.len() as f32).collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while x.len() - start > max {
+        // look for the cut in the last 40% of the piece
+        let (lo, hi) = ((start + max * 6 / 10) / FRAME, (start + max) / FRAME);
+        let from = (lo..=hi - QUIET).min_by(|&a, &b| {
+            let e = |i: usize| power[i..i + QUIET].iter().sum::<f32>();
+            e(a).partial_cmp(&e(b)).unwrap_or(std::cmp::Ordering::Equal)
+        }).unwrap_or(hi - QUIET);
+        let cut = (from + QUIET / 2) * FRAME;
+        out.push(&x[start..cut]);
+        start = cut;
+    }
+    out.push(&x[start..]);
+    out
+}
+
+/// Whether there is enough speech here to be worth transcribing (same bar as `trim_silence`).
+pub fn voiced_ms(x: &[f32]) -> usize {
+    voiced_frames(x).iter().filter(|&&v| v).count() * 20
+}
+
 /// 16 kHz mono 16-bit PCM WAV in memory, normalized so quiet microphones still upload a clear signal.
 pub fn wav_bytes(audio: &[f32]) -> Vec<u8> {
     let peak = audio.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -223,6 +255,26 @@ mod tests {
     #[test]
     fn steady_noise_alone_is_nothing() {
         assert!(trim_silence(&noise(RATE * 3, 0.05, 5)).is_none());
+    }
+
+    #[test]
+    fn long_takes_split_at_pauses() {
+        // 4 × (8 s of speech + 1 s of silence), pieces of at most 20 s
+        let mut x = Vec::new();
+        for _ in 0..4 {
+            x.extend(voice(8000, 0.2));
+            x.extend(vec![0.0; RATE]);
+        }
+        let parts = split_long(&x, RATE * 20);
+        assert_eq!(parts.concat(), x);
+        assert!(parts.len() > 1);
+        let mut at = 0;
+        for p in &parts[..parts.len() - 1] {
+            assert!(p.len() <= RATE * 20, "{}", p.len());
+            at += p.len();
+            assert_eq!(x[at], 0.0, "cut inside speech at {at}");
+        }
+        assert_eq!(split_long(&x[..RATE * 5], RATE * 20).len(), 1);
     }
 
     #[test]

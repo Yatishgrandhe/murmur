@@ -1,6 +1,6 @@
 [package]
 name = "murmur"
-version = "0.7.7"
+version = "0.8.0"
 description = "Hold a key, speak, get polished text in any app."
 edition = "2021"
 license = "Apache-2.0"
@@ -52,7 +52,9 @@ tauri-plugin-updater = "2"
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+# thin + 16 units: full LTO on one unit spent minutes per link (tests, then each crate type) to
+# save a few MB of binary. whisper.cpp, where the CPU time goes, is C++ and unaffected.
+lto = "thin"
+codegen-units = 16
 strip = true
 

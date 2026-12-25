@@ -145,7 +145,7 @@ export function Install({ os, onOs }: { os: OS; onOs: (o: OS) => void }) {
   const macSteps: Step[] = [
     {
       h: 'Download',
-      body: <>{exe.dmg ? fileLink(exe.dmg.url) : <a className="link" href="https://github.com/Yatishgrandhe/murmur/releases/latest">the .dmg</a>}, about {exe.dmg?.size ?? '35 MB'}, from the latest release. After this, Murmur updates itself.</>,
+      body: <>{exe.dmg ? fileLink(exe.dmg.url) : <a className="link" href="https://github.com/Yatishgrandhe/murmur/releases/latest">the .dmg</a>}, about {exe.dmg?.size ?? '190 MB'}, from the latest release. After this, Murmur updates itself.</>,
     },
     {
       h: 'Drag it into Applications',
@@ -188,7 +188,7 @@ export function Install({ os, onOs }: { os: OS; onOs: (o: OS) => void }) {
       <div className="wrap steps-inner">
         <div className="steps-head">
           <h2>Install it</h2>
-          <p className="body">About 35 MB with the speech model. That’s everything, and it updates itself from here on.</p>
+          <p className="body">About 190 MB with the speech model. That’s everything, and it updates itself from here on.</p>
           <Segmented label="Operating system" value={os} onChange={onOs} options={[{ id: 'mac', label: <><AppleGlyph size={14} /> macOS</> }, { id: 'windows', label: <><WindowsGlyph size={14} /> Windows</> }]} />
         </div>
         <AnimatePresence mode="wait" initial={false}>
