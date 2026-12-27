@@ -114,8 +114,8 @@ what you say isn't an instruction, it replaces the selection with your words.
 
 Murmur checks `releases/latest/download/latest.json` 20 seconds after launch and every hour, downloads a new version
 in the background (verified against the update-signing key built into the app) and installs it **by itself** once
-Murmur is idle: no dictation running or in the last 2 minutes, settings window closed. It then reopens quietly in the
-menu bar (on macOS a small helper waits for the old process to exit first, so the single-instance check doesn't stop
+Murmur is idle: no dictation running or in the last 2 minutes, settings window closed (or left behind
+other apps for 10 minutes). It then reopens quietly in the menu bar (on macOS a small helper waits for the old process to exit first, so the single-instance check doesn't stop
 the new one). **Restart to update** on Home, **Check for Updates…** in the menu bar, or quitting install it sooner.
 Turn it off under Shortcut → **Update automatically**. Versions before 0.7.0 don't have the updater (install 0.7.x by
 hand once), and 0.7.0/0.7.1 install only on restart or quit, so their first hop to 0.7.2 needs one of those.

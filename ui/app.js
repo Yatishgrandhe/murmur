@@ -286,7 +286,7 @@ function renderUpdate() {
   $('#updTitle').textContent = u.state === 'ready' ? `Murmur ${u.version} is ready` : `Downloading Murmur ${u.version}…`;
   const auto = st.settings.auto_update !== false;
   $('#updText').textContent = u.state === 'ready'
-    ? (auto ? 'It installs by itself the next time you’re not using Murmur, or restart now.' : 'Automatic updates are off, so it installs when you press Restart.') + ' Your permissions and settings stay.'
+    ? (auto ? 'Close this window and it installs by itself once you haven’t dictated for 2 minutes, or restart now.' : 'Automatic updates are off, so it installs when you press Restart.') + ' Your permissions and settings stay.'
     : `${u.progress ?? 0}%` + (auto ? ' · it installs by itself when you’re not using Murmur.' : '');
   $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
 }
@@ -302,7 +302,7 @@ function renderUpdateControls() {
   btn.disabled = u.state === 'checking' || u.state === 'downloading';
   btn.textContent = u.state === 'ready' ? 'Restart to Update' : u.state === 'checking' ? 'Checking…' : u.state === 'downloading' ? `Downloading ${pct}%` : 'Check for Updates';
   $('#updVersion').textContent = `Murmur ${v}`;
-  status.textContent = u.state === 'ready' ? `Version ${u.version} is downloaded. Restart to switch, or it installs by itself when you're not dictating.`
+  status.textContent = u.state === 'ready' ? `Version ${u.version} is downloaded. ` + (st.settings.auto_update !== false ? 'Restart to switch, or close this window: it installs by itself once you haven’t dictated for 2 minutes.' : 'Restart to switch.')
     : u.state === 'downloading' ? `Downloading version ${u.version}…`
     : u.state === 'checking' ? 'Looking for a new version…'
     : u.state === 'error' ? `Couldn't check for updates: ${u.error || 'unknown error'}`
@@ -327,7 +327,7 @@ async function updateAction() {
   toast(n.state === 'current' ? `You're on the latest version (${st.version})` : n.state === 'ready' ? `Murmur ${n.version} is ready: press Restart to Update` : n.state === 'error' ? (n.error || 'Update check failed') : 'Downloading the update…');
 }
 $('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };
-$('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.checked })) renderUpdate(); };
+$('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.checked })) { renderUpdate(); renderUpdateControls(); } };
 $('#updAction').onclick = updateAction;
 // the sidebar chip: installs a ready update, otherwise opens the Updates card and checks
 $('#ver').onclick = () => {

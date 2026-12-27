@@ -201,6 +201,9 @@ test('the update button is always visible and does the next step', async () => {
   // ready: the button and the highlighted chip both restart into the new version
   emit('update', { state: 'ready', version: '9.9.9' }); await tick(10);
   assert.equal($('#updAction').textContent, 'Restart to Update');
+  // an open window holds the update back, so it says so
+  assert.match($('#updStatus').textContent, /close this window/);
+  assert.match($('#updText').textContent, /Close this window/);
   assert.ok($('#ver').classList.contains('ready') && $('#ver').textContent === 'Update to 9.9.9');
   $('#ver').click(); await tick(20);
   assert.ok(calls.some(([c]) => c === 'install_update'), 'the sidebar chip installs a ready update');
