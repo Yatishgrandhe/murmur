@@ -127,11 +127,11 @@ export function Shortcut({ os }: { os: OS }) {
         </div>
         <ul className="shortcut-lines">
           <li><Keys keys={keys} /><span><b>Hold</b> to talk. Let go and it’s pasted where your cursor is.</span></li>
-          <li><Keys keys={keys} /><span><b>Tap once</b> for hands-free. It ends about a second after you stop talking, or tap again to finish.</span></li>
+          <li><Keys keys={keys} /><span><b>Tap once</b> for hands-free. It ends after 3 seconds of quiet, or tap again to finish at once.</span></li>
           <li><kbd className="kbds" aria-label="Stop button, or Esc"><StopGlyph className="pill-stop--inline" /><kbd className="kbd" aria-hidden>Esc</kbd></kbd><span><b>Stop</b> on the pill ends the take now and still writes it. <b>Esc</b> cancels: nothing gets typed.</span></li>
           <li><Keys keys={PASTE[os]} /><span><b>Paste it again.</b> The last dictation stays on the clipboard, even if no text field had focus.</span></li>
         </ul>
-        <p className="shortcut-note">Want different keys, or a shorter or longer pause (0.6 to 3 s)? Change them in Murmur › Shortcut.</p>
+        <p className="shortcut-note">Want different keys, or a shorter or longer pause (1.5 to 5 s)? Change them in Murmur › Shortcut.</p>
       </div>
     </section>
   );
@@ -150,7 +150,7 @@ export function Wake({ os }: { os: OS }) {
         <blockquote className="wake-quote">“Hey Murmur, tell John I’m running late.”</blockquote>
         <Waveform level={level} bars={72} color="#ffffff" className="wake-meter" />
         <p className="wake-line">
-          Say “Hey Murmur”, pause, then talk. Or say it all in one breath. It wraps up within 0.7 s of you going quiet, since it’s a live conversation. It’s off until you turn it on in Murmur › Shortcut.{' '}
+          Say “Hey Murmur”, pause, then talk. On a Mac you can say it all in one breath. It keeps listening until 3 seconds of quiet (adjustable), or you press the stop button or the shortcut. It’s off until you turn it on in Murmur › Shortcut.{' '}
           {os === 'windows'
             ? 'Windows’ offline phrase recognizer listens for it, so background audio isn’t uploaded.'
             : 'Your Mac listens for it on-device with the bundled speech model. It catches the usual mis-hearings (“Hey, Mermer”, “Heymurmur”, an “um” first) and ignores everything else.'}
@@ -227,7 +227,7 @@ export function Everywhere() {
             <span className="fit-k">In {order[order.length - 1].app}</span>
             <span className="fit-v">{order[order.length - 1].style}</span>
           </p>
-          <p className="fit-fine">It reads only which app is in front and, in a browser on a Mac, the site’s host name: never the page, its title or the full address. On Windows, browsers get your main style. If you can type in it, Murmur can paste into it.</p>
+          <p className="fit-fine">It reads only which app is in front and, in a browser, the site’s host name: never the page, its title or the full address. In terminals and code editors it checks the window title for an AI assistant. If you can type in it, Murmur can paste into it.</p>
         </div>
         <div className="fan">
           {order.map((a, k) => {

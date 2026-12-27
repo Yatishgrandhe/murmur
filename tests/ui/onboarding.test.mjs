@@ -19,7 +19,7 @@ async function boot({ settings = {}, history = [], perms, provider, micAnswer = 
     shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '',
     anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {},
     auto_update: true, dictionary: [], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true,
-    end_pause_ms: 1000, prompt_questions: true, onboarded: false, last_version: '', ...settings,
+    end_pause_ms: 3000, prompt_questions: true, onboarded: false, last_version: '', ...settings,
   };
   const backend = {
     get_state: () => ({
@@ -109,9 +109,12 @@ test('dictations after setup do not throw in the settings window', async () => {
   const ui = await boot({ settings: { onboarded: true }, history: [{ ts: Date.now(), raw: 'a', text: 'A', provider: 'claude', seconds: 1, ms: 300 }] });
   const { $, emit, tick, errors } = ui;
   assert.ok($('#onboard').classList.contains('hidden'));
-  for (const phase of ['listening', 'transcribing', 'done', 'idle']) emit('phase', { phase });
+  for (const phase of ['listening', 'transcribing', 'done', 'error', 'idle']) emit('phase', { phase, text: 'zebra secret words', detail: 'quokka detail' });
   await tick(20);
   assert.deepEqual(errors, []);
+  const reports = ui.calls.filter(([c]) => c === 'ui_report');
+  assert.ok(reports.length >= 5);
+  assert.doesNotMatch(JSON.stringify(reports), /zebra|secret|quokka/, 'dictated text would end up in murmur.log');
 });
 
 test('a reinstall with everything still set up skips setup', async () => {
@@ -202,4 +205,24 @@ test('the update button is always visible and does the next step', async () => {
   $('#ver').click(); await tick(20);
   assert.ok(calls.some(([c]) => c === 'install_update'), 'the sidebar chip installs a ready update');
   assert.deepEqual(errors, []);
+});
+
+const pause = async ms => boot({ settings: { onboarded: true, end_pause_ms: ms }, history: [{ ts: Date.now(), raw: 'a', text: 'A', provider: 'claude', seconds: 1, ms: 300 }] });
+
+test('the pause select offers 1.5 to 5 s and never goes blank for another saved value', async () => {
+  for (const [saved, shown, label] of [[3000, '3000', '3 s'], [0, '3000', '3 s'], [1000, '1000', '1 s'], [2200, '2200', '2.2 s'], [8000, '8000', '8 s']]) {
+    const ui = await pause(saved);
+    const sel = ui.$('#endPause');
+    assert.equal(sel.value, shown);
+    assert.equal(sel.selectedOptions[0].textContent, label);
+    const values = [...sel.options].map(o => +o.value);
+    assert.deepEqual(values, [...values].sort((a, b) => a - b));
+    for (const v of [1500, 2000, 3000, 4000, 5000]) assert.ok(values.includes(v));
+    assert.equal(ui.$('[data-pause]').textContent, label);
+  }
+  const ui = await pause(1000);
+  ui.$('#endPause').value = '4000'; ui.$('#endPause').dispatchEvent(new ui.w.Event('change')); await ui.tick(20);
+  assert.equal(ui.saved().end_pause_ms, 4000);
+  assert.equal(ui.$('#endPause').options.length, 5, 'the extra option goes away');
+  assert.doesNotMatch(ui.w.document.body.textContent, /0\.7 s/);
 });

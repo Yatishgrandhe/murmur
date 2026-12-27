@@ -1,0 +1,30 @@
+name: Bug report
+description: Something doesn't work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the app you were dictating into.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Murmur version and OS
+      placeholder: "0.7.7, macOS 15 / Windows 11"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: "macOS: ~/Library/Logs/Murmur/murmur.log. Windows: %APPDATA%\\Murmur\\murmur.log. Check for anything private before pasting."
+      render: text

@@ -2,7 +2,8 @@
 
 <h1 align="center">Murmur</h1>
 <p align="center"><b>Hold a key. Talk. Polished text appears wherever you're typing.</b><br>
-For macOS and Windows. Uses the Claude or ChatGPT plan you already pay for.</p>
+For macOS and Windows. Uses the Claude or ChatGPT plan you already pay for.<br>
+Open source under the <a href="LICENSE">Apache License 2.0</a>.</p>
 
 ---
 
@@ -21,8 +22,8 @@ what you meant to type, and pastes it into the app you're in: Slack, Gmail, VS C
   (Free ChatGPT speech recognition reads the access token Codex saved and sends it only to chatgpt.com.)
   API keys and a no-AI mode are there too.
 - **Fast.** About **1 second** from letting go of the key to finished text, on an M4 MacBook (measured below).
-- **Free, offline speech-to-text that ships in the installer.** A small Whisper model (tiny.en, 32 MB) comes with
-  Murmur and runs on your computer: no download, no account, nothing uploaded. On an M-series Mac a 14-second
+- **Free, offline speech-to-text that ships in the installer.** A Whisper model (small.en, 190 MB) comes with
+  Murmur and runs on your computer: no download, no account, nothing uploaded. On an M-series Mac a 10-second
   dictation transcribes in about 0.1 s. You can switch to ChatGPT's transcription (free with a ChatGPT plan, through
   Codex's sign-in) or to the recognizer built into your OS. Claude has no speech-to-text service other apps may use,
   so Claude does the rewrite.
@@ -31,15 +32,15 @@ what you meant to type, and pastes it into the app you're in: Slack, Gmail, VS C
   picks the style; change or turn off any of it under AI Rewrite.
 - **Updates itself.** Murmur checks every hour, downloads new versions in the background and installs them by itself
   when you're not dictating. Every release is signed with the same certificate, so permissions and settings carry over.
-- **Small.** The installer is about 35 MB, almost all of it the speech model.
+- **One download.** The installer is about 190 MB, almost all of it the speech model. Nothing else to fetch.
 
 ## Install
 
 1. Open the [**Releases**](../../releases/latest) page and download one file:
-   - **macOS (Apple Silicon):** `Murmur_x.y.z_aarch64.dmg` (about 35 MB). Open it and drag Murmur into
+   - **macOS (Apple Silicon):** `Murmur_x.y.z_aarch64.dmg` (about 190 MB). Open it and drag Murmur into
      **Applications**, then open it from there. Running it straight from the disk image works, but macOS then won't
      remember its permissions. The first time, **right-click Murmur → Open**: the release isn't notarized by Apple yet.
-   - **Windows 10/11 (x64):** `Murmur_x.y.z_x64-setup.exe` (about 35 MB). It installs for your user only, with no admin
+   - **Windows 10/11 (x64):** `Murmur_x.y.z_x64-setup.exe` (about 190 MB). It installs for your user only, with no admin
      prompt. If SmartScreen warns you, click **More info → Run anyway**.
 2. Open Murmur. A setup window lists only the steps you haven't done yet: anything already allowed or connected
    (after a reinstall or update, say) is skipped.
@@ -86,10 +87,12 @@ front (its bundle id on macOS, its exe name on Windows) and uses that context's 
 | AI assistants | ChatGPT, Claude, Codex, Perplexity | Prompt |
 | Notes & docs | Notes, Notion, Obsidian, Word, Pages, Bear | your main style |
 
-**Websites count too (macOS).** In a browser (Safari, Chrome, Arc, Edge, Brave, Firefox, Opera, Vivaldi, Dia…)
-Murmur reads only the site's host through Accessibility, never the page, its title or the full URL: Gmail and
+**Websites count too.** In a browser (Safari, Chrome, Arc, Edge, Brave, Firefox, Opera, Vivaldi, Dia…)
+Murmur keeps only the site's host, read through Accessibility (UI Automation on Windows), never the page, its title or the full URL: Gmail and
 Outlook on the web get Email, Slack/Discord/WhatsApp web get Casual, ChatGPT/Claude/Gemini get Prompt, Google Docs
-and Notion get your notes style. Unknown sites, and browsers on Windows, use your main style.
+and Notion get your notes style. Unknown sites use your main style. In a terminal or code
+editor it also checks the window title for an AI assistant running there (Claude Code, Codex…). None of this is logged,
+saved or sent.
 
 Any other app uses your main style. With Prompt Mode on (menu bar), apps listed here still get their own style (a Slack message stays a message) and every other app gets a prompt. History shows which app and style each
 dictation used.
@@ -121,10 +124,11 @@ hand once), and 0.7.0/0.7.1 install only on restart or quit, so their first hop 
 
 **Voice → Speech recognition** chooses how your voice becomes text:
 
-- **On this computer** (default): the Whisper tiny.en model (q5_1 quantized, 32 MB, from
+- **On this computer** (default): the Whisper small.en model (q5_1 quantized, 190 MB, from
   [whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)) bundled in the installer, run by whisper.cpp (Metal on
   Apple Silicon, CPU on Windows). It's loaded and warmed up when Murmur starts, silence is trimmed, and the encoder only
-  processes as much audio as you spoke, so a dictation takes well under a second (measured below). English only: for
+  processes as much audio as you spoke, so a dictation takes well under a second on Apple Silicon (measured below)
+  and longer on a PC, where it runs on the CPU. English only: for
   other languages Murmur uses ChatGPT if you're signed in, otherwise the built-in recognizer. On macOS the wake word
   uses this model too, so Speech Recognition permission isn't needed. The very first launch after installing compiles
   the model's GPU code once (about 10 s, in the background).
@@ -166,10 +170,10 @@ it. With no AI connected, Murmur still works and pastes the raw transcript.
 | Do this | Result |
 |---|---|
 | **Hold** the shortcut, talk, release | Dictate a sentence or a paragraph |
-| **Tap** the shortcut once | Hands-free: talk, then just stop. Murmur finishes about 1 s after you stop (0.7 s at most in chat apps and after "Hey Murmur"; adjustable in **Shortcut → Stop after a pause of**), or tap again |
+| **Tap** the shortcut once | Hands-free: talk, then just stop. The take ends after 3 s of quiet, in every app (adjustable from 1.5 to 5 s in **Shortcut → Stop after a pause of**). Tap again to end it at once |
 | Click **■** on the pill | Stop now: while listening, finish at once and write what you said; while transcribing or polishing, drop the result (nothing is pasted). Also in the menu bar as **Stop Dictation** |
 | **Esc** | Cancel (while listening), or drop the result (while transcribing or polishing) |
-| Say "Hey Murmur" (wake word on) | Starts a hands-free dictation, like the tap. Or say it all at once: "Hey Murmur, tell John I'm running late" |
+| Say "Hey Murmur" (wake word on) | Starts a hands-free dictation, like the tap. On a Mac you can say it all at once: "Hey Murmur, tell John I'm running late"; on Windows, wait for the pill first. Either way it keeps listening until 3 s of quiet (or your chosen pause), the stop button or the shortcut |
 | Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**). Talking *about* questions ("if I say no questions…") doesn't count |
 | Say "new paragraph", "new line", "comma", "question mark"… | Formatting, typed for you |
 
@@ -213,16 +217,19 @@ what you said.
 
 ## Measured (Apple M4, Claude Haiku via a Pro plan)
 
-Bundled Whisper tiny.en (q5_1, Metal), release build, model already loaded:
+Bundled Whisper small.en (q5_1, Metal), release build, model already loaded, over 191 test clips: half finish within
+0.08 s and nine in ten within 0.13 s. A 10 s clip takes about 0.1 s.
 
-| Clip | Speech-to-text |
+| Model | Word error rate, same 191 clips |
 |---|---|
-| 1.2 s ("Ship it on Wednesday.") | 0.04 s |
-| 4.5 s | 0.05–0.06 s |
-| 14.3 s | 0.12 s |
+| tiny.en (shipped up to 0.7.7) | 17.2% |
+| base.en | 12.7% |
+| **small.en (shipped now)** | **8.6%** |
+
+The clips are mostly synthesized voices, some with added noise, so expect different numbers from your own microphone.
 
 Loading the model at launch takes about 0.2 s (about 10 s once, the first time ever, while macOS compiles its GPU
-code). The table below is from the earlier Whisper engine.
+code). The table below is from an earlier version.
 
 | Clip | Whisper | Release → text pasted |
 |---|---|---|
@@ -234,8 +241,7 @@ code). The table below is from the earlier Whisper engine.
 Speed depends on the AI service: Claude Haiku usually answers in about 0.9 s, with occasional slow ones around 3 s.
 ChatGPT plans can only use Codex's full model, so they take about 3–4.5 s.
 
-Reproduce with `cargo run --release --example e2e -- clip.wav claude clean` (the WAV can come from macOS `say`), or
-test the whole app, windows included, with a recorded clip standing in for the mic:
+To test the whole app, windows included, with a recorded clip standing in for the mic (the WAV can come from macOS `say`):
 
 ```bash
 MURMUR_SELFTEST=clip.wav MURMUR_REPORT=report.jsonl MURMUR_SELFTEST_PROVIDER=claude \
@@ -253,15 +259,19 @@ Requirements: Rust (stable), Node 18+ and CMake. On Windows you also need the Vi
 
 ```bash
 npm install
-bash scripts/fetch-model.sh   # the 32 MB speech model bundled into the app (checksum-verified)
+bash scripts/fetch-model.sh   # the 190 MB speech model bundled into the app (checksum-verified)
 npx tauri dev          # run with hot reload
 npx tauri build        # .app + .dmg on macOS, setup .exe on Windows
+npm test               # UI lint and tests
 cd src-tauri && cargo test --release
 ```
 
+`npx tauri build` also makes signed update packages, which need the release signing key; see
+[CONTRIBUTING.md](CONTRIBUTING.md) for the command that skips them, the self-test and the code layout.
+
 Releases are built by GitHub Actions: pushing a tag like `v0.1.0` builds the macOS and Windows installers and attaches them
-to a GitHub Release (`.github/workflows/release.yml`). Every push runs tests, clippy and a release build on both macOS and
-Windows (`ci.yml`).
+to a GitHub Release (`.github/workflows/release.yml`). Pull requests and pushes to `main` run tests, clippy and a release
+build on both macOS and Windows (`ci.yml`).
 
 ### Project layout
 
@@ -273,7 +283,7 @@ src-tauri/src/
   apps.rs      frontmost app (NSWorkspace / foreground window exe) → writing context → style
   selection.rs selected text for voice editing: macOS Accessibility (AXSelectedText), Windows UI Automation
   updater.rs   background update check/download (tauri-plugin-updater), install on restart or quit
-  local_stt.rs bundled Whisper tiny.en via whisper.cpp: loaded at launch, length-sized encoder context, freed at exit
+  local_stt.rs bundled Whisper small.en via whisper.cpp: loaded at launch, length-sized encoder context, freed at exit
   vad.rs       energy VAD (silence trim / "nothing said"), WAV encoding, phantom-phrase filter
   chatgpt_stt.rs free ChatGPT-plan speech-to-text through Codex's sign-in (backend-api/transcribe), refresh via codex
   llm.rs       rewrite prompt + styles, Claude Code / Codex / API providers, pre-warming, output cleanup
@@ -301,6 +311,8 @@ ui/            overlay pill (canvas waves) and the settings / onboarding window.
 
 ## License
 
-Apache-2.0. Speech recognition by OpenAI's Whisper model (MIT) through whisper.cpp (MIT), by ChatGPT (with your plan),
+Murmur is open source under the [Apache License 2.0](LICENSE). Contributions are welcome ([CONTRIBUTING.md](CONTRIBUTING.md)),
+security reports go through [SECURITY.md](SECURITY.md), and dependencies are credited in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Speech recognition by OpenAI's Whisper model (MIT) through whisper.cpp (MIT), by ChatGPT (with your plan),
 or by the operating system (Apple Speech on macOS, Windows speech recognition on Windows).
 Murmur is an independent project and is not affiliated with Anthropic or OpenAI.

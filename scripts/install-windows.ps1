@@ -10,7 +10,16 @@ $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
 npm ci
-npx tauri build --bundles nsis
+# The speech model isn't in the repo. Git's own bash runs the script (plain "bash" may be WSL's).
+$gitBash = Join-Path $env:ProgramFiles "Git\bin\bash.exe"
+if (-not (Test-Path $gitBash)) { throw "Install Git for Windows (winget install Git.Git): its bash downloads the speech model." }
+& $gitBash scripts/fetch-model.sh
+if ($LASTEXITCODE -ne 0) { throw "Couldn't download the speech model." }
+# No update packages: signing them needs the release key, which only the release workflow has.
+# (The override goes in a file because Windows PowerShell strips the quotes from inline JSON.)
+$override = Join-Path $env:TEMP "murmur-local-build.json"
+Set-Content -Path $override -Encoding ascii -Value '{"bundle":{"createUpdaterArtifacts":false}}'
+npx tauri build --bundles nsis --config $override
 
 $installer = Get-ChildItem "src-tauri\target\release\bundle\nsis\*-setup.exe" |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1

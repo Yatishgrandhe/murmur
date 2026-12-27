@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Downloads the speech model that ships inside Murmur's installer (Whisper tiny.en, q5_1,
-# 32 MB) into src-tauri/resources/ and checks its SHA-256. Safe to run again: a verified copy is kept.
+# Downloads the speech model that ships inside Murmur's installer (Whisper small.en, q5_1,
+# 190 MB) into src-tauri/resources/ and checks its SHA-256. Safe to run again: a verified copy is kept.
 set -euo pipefail
 
-NAME="ggml-tiny.en-q5_1.bin"
-SHA256="c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b"
+NAME="ggml-small.en-q5_1.bin"
+SHA256="bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30"
 URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${NAME}"
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)/src-tauri/resources"

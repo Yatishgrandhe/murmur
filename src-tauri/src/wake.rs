@@ -2,11 +2,27 @@
 //! speech, and only those clips are run through the already-loaded Whisper model and matched
 //! against the wake phrase. Nothing leaves the computer unless the phrase is heard.
 
-/// Cuts a continuous 16 kHz stream into speech utterances.
+/// Cuts a continuous 16 kHz stream into speech utterances and says when to check one for the wake
+/// phrase. A take that starts with the phrase stays open, so a check doesn't wait for the speaker to
+/// finish: it runs at the first short pause, or 2 s into speech that hasn't paused.
+///
+/// Each check is a Whisper pass, so there are at most `MAX_CHECKS` per utterance, and speech that
+/// never pauses (a TV) is checked once and then ignored until it does.
 pub struct Segmenter {
+    /// the utterance so far (from its pre-roll), or the pre-roll while nobody is speaking
     buf: Vec<f32>,
+    /// energy and length of the frame being measured (chunks arrive in any size)
+    frame_sq: f32,
+    frame_len: usize,
     in_speech: bool,
+    /// set when an utterance ran past `MAX_LEN`: nothing is collected until it pauses
+    draining: bool,
     silence: usize,
+    /// where speech began in `buf`
+    onset: usize,
+    checks: u8,
+    /// there has been speech since the last check
+    unchecked: bool,
     /// background level (rolling minimum of frame RMS, in samples of stream time)
     floor: crate::audio::RollingMin,
     /// stream time, in samples
@@ -15,11 +31,14 @@ pub struct Segmenter {
 
 const RATE: usize = 16_000;
 const FRAME: usize = 480; // 30 ms
+const CHECK_PAUSE: usize = RATE * 35 / 100; // a short pause: check what was said
+const CHECK_AFTER: usize = RATE * 2; // no pause yet: check while the speaker is still talking
 const END_SILENCE: usize = RATE * 7 / 10; // 0.7 s pause ends an utterance
-const MAX_LEN: usize = RATE * 8; // longest clip we bother transcribing
-const MIN_LEN: usize = RATE * 4 / 10; // "Hey Murmur" is ~0.6 s
+const MAX_LEN: usize = RATE * 8; // longest utterance
+const MIN_SPEECH: usize = RATE * 3 / 10; // "Hey Murmur" is ~0.6 s
 const PRE_ROLL: usize = RATE * 3 / 10; // keep a little audio from before speech started
 const FLOOR_WINDOW: usize = RATE * 3; // background level = quietest frame of the last 3 s
+const MAX_CHECKS: u8 = 2;
 
 impl Default for Segmenter {
     fn default() -> Self {
@@ -29,21 +48,46 @@ impl Default for Segmenter {
 
 impl Segmenter {
     pub fn new() -> Self {
-        Segmenter { buf: Vec::new(), in_speech: false, silence: 0, floor: crate::audio::RollingMin::new(FLOOR_WINDOW as f32), t: 0 }
+        Segmenter {
+            buf: Vec::new(),
+            frame_sq: 0.0,
+            frame_len: 0,
+            in_speech: false,
+            draining: false,
+            silence: 0,
+            onset: 0,
+            checks: 0,
+            unchecked: false,
+            floor: crate::audio::RollingMin::new(FLOOR_WINDOW as f32),
+            t: 0,
+        }
     }
 
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.frame_sq = 0.0;
+        self.frame_len = 0;
         self.in_speech = false;
+        self.draining = false;
         self.silence = 0;
     }
 
-    /// Feed 16 kHz mono samples; returns finished utterances.
+    /// Feed 16 kHz mono samples; returns clips to check. A clip is everything from the start of the
+    /// utterance (plus pre-roll) up to the last sample fed, so the take can continue from it.
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
         let mut out = Vec::new();
-        for frame in samples.chunks(FRAME) {
-            let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
-            self.t += frame.len();
+        let mut due = false;
+        for &x in samples {
+            self.buf.push(x);
+            self.frame_sq += x * x;
+            self.frame_len += 1;
+            if self.frame_len < FRAME {
+                continue;
+            }
+            let rms = (self.frame_sq / FRAME as f32).sqrt();
+            self.frame_sq = 0.0;
+            self.frame_len = 0;
+            self.t += FRAME;
             // Background level: a rolling minimum. (The lowest value ever seen would stay pinned
             // at the digital silence the mic delivers while it starts, so in a noisy room every
             // frame looked "loud" and the stream became back-to-back 8 s clips of noise.)
@@ -52,32 +96,46 @@ impl Segmenter {
             }
             let floor = self.floor.min().unwrap_or(0.0);
             let loud = rms > (floor * 3.0).max(0.004);
-            self.buf.extend_from_slice(frame);
+            self.silence = if loud { 0 } else { self.silence + FRAME };
             if self.in_speech {
-                if loud {
-                    self.silence = 0;
-                } else {
-                    self.silence += frame.len();
+                self.unchecked |= loud;
+                // speech from its onset to the last loud frame
+                let spoken = self.buf.len().saturating_sub(self.onset + self.silence);
+                let paused = self.silence >= CHECK_PAUSE && self.unchecked;
+                let long = self.checks == 0 && self.buf.len() - self.onset >= CHECK_AFTER;
+                if self.checks < MAX_CHECKS && spoken >= MIN_SPEECH && (paused || long) {
+                    due = true;
+                    self.checks += 1;
+                    self.unchecked = false;
                 }
-                let done = self.silence >= END_SILENCE || self.buf.len() >= MAX_LEN;
-                if done {
-                    let clip = std::mem::take(&mut self.buf);
-                    let speech_len = clip.len().saturating_sub(self.silence);
-                    // clips cut at MAX_LEN are kept too: the phrase is at their start
-                    if speech_len >= MIN_LEN {
-                        out.push(clip);
+                let too_long = self.buf.len() >= MAX_LEN;
+                if self.silence >= END_SILENCE || too_long {
+                    if std::mem::take(&mut due) {
+                        out.push(self.buf.clone());
                     }
+                    self.buf.clear();
                     self.in_speech = false;
-                    self.silence = 0;
+                    self.draining = too_long && self.silence < CHECK_PAUSE;
                 }
+                continue;
+            }
+            if self.draining {
+                self.draining = self.silence < CHECK_PAUSE;
             } else if loud {
                 self.in_speech = true;
-                self.silence = 0;
-                let keep = self.buf.len().min(PRE_ROLL + frame.len());
-                self.buf.drain(..self.buf.len() - keep);
-            } else if self.buf.len() > PRE_ROLL {
-                self.buf.drain(..self.buf.len() - PRE_ROLL);
+                self.onset = self.buf.len() - FRAME;
+                self.checks = 0;
+                self.unchecked = true;
             }
+            let keep = PRE_ROLL + if self.in_speech { FRAME } else { 0 };
+            if self.buf.len() > keep {
+                let cut = self.buf.len() - keep;
+                self.buf.drain(..cut);
+                self.onset = self.onset.saturating_sub(cut);
+            }
+        }
+        if due {
+            out.push(self.buf.clone());
         }
         out
     }
@@ -161,6 +219,12 @@ fn similar(key: &str, target: &str) -> bool {
 }
 
 const GREETINGS: [&str; 7] = ["hey", "hi", "okay", "ok", "a", "hay", "hei"];
+/// `similar`, and starting with the same sound: "farmer" and "warmer" are one letter from "murmur"
+/// but are other words.
+fn is_name(key: &str, name: &str) -> bool {
+    key.chars().next() == name.chars().next() && similar(key, name)
+}
+
 /// Short sounds people make before the phrase ("Um, hey Murmur"); at most two are skipped.
 const FILLERS: [&str; 14] =
     ["um", "umm", "uh", "uhh", "uhm", "oh", "ah", "er", "erm", "hmm", "hm", "so", "well", "okay"];
@@ -170,7 +234,7 @@ const MAX_FILLERS: usize = 2;
 /// returns the index of the last token used.
 fn match_name(toks: &[Tok], j: usize, name: &str) -> Option<usize> {
     let t = toks.get(j)?;
-    if similar(&t.key, name) {
+    if is_name(&t.key, name) {
         return Some(j);
     }
     // a split name must line up exactly; a fuzzy join would let "Mark, more…" through
@@ -194,7 +258,7 @@ fn match_at(toks: &[Tok], i: usize, prefix: &[String], name: &str) -> Option<usi
                 .map(|g| phonetic(g))
                 .chain(std::iter::once(first_key))
                 .filter(|g| g.len() >= 2)
-                .any(|g| t.key.strip_prefix(g.as_str()).is_some_and(|rest| similar(rest, name)));
+                .any(|g| t.key.strip_prefix(g.as_str()).is_some_and(|rest| is_name(rest, name)));
             if glued {
                 return Some(i);
             }
@@ -235,16 +299,50 @@ pub fn match_wake(transcript: &str, phrase: &str) -> Option<String> {
         return None;
     }
     for skip in 0..=MAX_FILLERS {
-        if skip > 0 && !toks.get(skip - 1).is_some_and(|t| FILLERS.contains(&t.word.as_str())) {
+        // Whisper sometimes writes a noise before "hey" as "I'm"
+        let filler = |t: &Tok| FILLERS.contains(&t.word.as_str()) || (t.word == "i'm" && toks.get(skip).is_some_and(|n| n.word == "hey"));
+        if skip > 0 && !toks.get(skip - 1).is_some_and(filler) {
             break;
         }
         if let Some(last) = match_at(&toks, skip, prefix, &name) {
             // the remainder, taken from the original text so punctuation/case survive
-            let rest = transcript[toks[last].end..].trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
+            let rest = transcript[toks[last].end..]
+                .trim_start_matches(|c: char| c.is_whitespace() || ",.;:!?-\u{2013}\u{2014}\u{2026}".contains(c))
+                .trim();
+            let rest = if rest.chars().any(char::is_alphanumeric) { rest } else { "" };
             return Some(rest.to_string());
         }
     }
     None
+}
+
+/// What Whisper writes for "murmur" when it isn't told to expect it, beyond what `match_wake` takes.
+const HEARD_AS: [&str; 8] = ["mama", "muma", "rumor", "ruma", "remember", "murr", "murrow", "mers"];
+
+/// Second opinion on a clip that matched: `unprompted` is the same clip decoded without the wake
+/// phrase as a spelling hint. With the hint, Whisper writes "Hey Murmur" for "Hey Marvin", "Hey
+/// Mona" or "Hey farmer"; without it those come out as what they are, and this returns false.
+/// Only the default name has known mishearings, so other phrases are not second-guessed.
+pub fn confirm_wake(unprompted: &str, phrase: &str) -> bool {
+    let name = tokenize(phrase).pop().map(|t| t.word);
+    if name.as_deref() != Some("murmur") || match_wake(unprompted, phrase).is_some() {
+        return true;
+    }
+    let toks = tokenize(unprompted);
+    let heard = toks.iter().skip_while(|t| FILLERS.contains(&t.word.as_str()) && !GREETINGS.contains(&t.word.as_str()));
+    let mut heard = heard.map(|t| t.word.as_str());
+    heard.next().is_some_and(|g| GREETINGS.contains(&g)) && heard.next().is_some_and(|w| HEARD_AS.contains(&w))
+}
+
+/// The transcript of a whole wake-word take without the wake phrase (and any filler) that opens
+/// it, its first letter capitalised. Unchanged when it doesn't open with the phrase.
+pub fn strip_wake(transcript: &str, phrase: &str) -> String {
+    let Some(rest) = match_wake(transcript, phrase) else { return transcript.to_string() };
+    if !rest.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
+    let mut chars = rest.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -304,6 +402,115 @@ mod tests {
         ] {
             assert_eq!(wakes(t), None, "{t}");
         }
+    }
+
+    #[test]
+    fn rejects_words_that_only_rhyme() {
+        for t in ["Hey farmer", "Hey, warmer today", "Hey Barma"] {
+            assert_eq!(wakes(t), None, "{t}");
+        }
+        assert_eq!(wakes("I'm hey Murmur").as_deref(), Some(""));
+        assert_eq!(wakes("I'm a mermaid"), None);
+    }
+
+    #[test]
+    fn second_opinion() {
+        let ok = |t: &str| confirm_wake(t, "Hey Murmur");
+        for t in ["Hey, murmur.", "Hey mama!", "Hey, rumor, what is on today?", "Hey remember, open my notes.", "Um, hey, Murr.", "Okay, remember."] {
+            assert!(ok(t), "{t}");
+        }
+        for t in ["Hey Marvin", "Hey Mona", "Hey mom.", "A. Farmer.", "Hey Merlin.", "Hey, Mary.", "Hey Murphy!", "See you next time.", "remember the milk", ""] {
+            assert!(!ok(t), "{t}");
+        }
+        assert!(confirm_wake("Hey Travis", "Hey Jarvis"));
+    }
+
+    #[test]
+    fn strips_the_phrase_from_a_take() {
+        let strip = |t: &str| strip_wake(t, "Hey Murmur");
+        assert_eq!(strip("Hey Murmur, write an email to John."), "Write an email to John.");
+        assert_eq!(strip("Um, hey Mermer. tell Sam I'm late, OK?"), "Tell Sam I'm late, OK?");
+        assert_eq!(strip("Hey Murmur... \"Quoted\" first"), "\"Quoted\" first");
+        assert_eq!(strip("Hey Murmur, $5 is owed"), "$5 is owed");
+        assert_eq!(strip("Hey Murmur, \u{e9}crire"), "\u{c9}crire");
+        assert_eq!(strip("Hey Murmur.\nLine one.\nLine two."), "Line one.\nLine two.");
+        assert_eq!(strip("Hey Murmur."), "");
+        assert_eq!(strip("write hey Murmur down"), "write hey Murmur down");
+        assert_eq!(strip("  as it was  "), "  as it was  ");
+    }
+
+    /// 16 kHz test signals
+    fn quiet(secs: f32) -> Vec<f32> {
+        vec![0.0005; (secs * RATE as f32) as usize]
+    }
+    fn speech(secs: f32) -> Vec<f32> {
+        // with the short dips between syllables that keep it apart from the background level
+        (0..(secs * RATE as f32) as usize).map(|i| if i % (RATE / 2) >= RATE * 2 / 5 { 0.0005 } else { 0.05 * (i as f32 * 0.07).sin() }).collect()
+    }
+    /// Feeds `x` in mic-sized chunks; for each clip, the number of samples fed so far and its length.
+    fn feed(s: &mut Segmenter, x: &[f32]) -> Vec<(usize, usize)> {
+        let (mut fed, mut out) = (0, Vec::new());
+        for chunk in x.chunks(528) {
+            fed += chunk.len();
+            out.extend(s.push(chunk).into_iter().map(|c| (fed, c.len())));
+        }
+        out
+    }
+    fn secs(n: usize) -> f32 {
+        n as f32 / RATE as f32
+    }
+
+    #[test]
+    fn segmenter_checks_at_a_short_pause() {
+        let x = [quiet(1.0), speech(0.8), quiet(2.0)].concat();
+        let got = feed(&mut Segmenter::new(), &x);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (at, len) = got[0];
+        assert!((secs(at) - 2.15).abs() < 0.1, "checked at {} s", secs(at));
+        // pre-roll, speech and the pause, nothing dropped
+        assert!((secs(len) - 1.45).abs() < 0.1, "clip of {} s", secs(len));
+    }
+
+    #[test]
+    fn segmenter_checks_while_still_talking_and_the_clip_is_everything_so_far() {
+        let x = [quiet(1.0), speech(5.0)].concat();
+        let mut s = Segmenter::new();
+        let (mut fed, mut clips) = (0, Vec::new());
+        for chunk in x.chunks(528) {
+            fed += chunk.len();
+            clips.extend(s.push(chunk).into_iter().map(|c| (fed, c)));
+        }
+        assert_eq!(clips.len(), 1);
+        let (at, clip) = &clips[0];
+        assert!((secs(*at) - 3.0).abs() < 0.1, "checked at {} s", secs(*at));
+        assert_eq!(&clip[..], &x[at - clip.len()..*at]);
+    }
+
+    #[test]
+    fn segmenter_checks_an_utterance_at_most_twice() {
+        // "Hey ... murmur ... and ... more", pauses shorter than the one that ends an utterance
+        let x = [quiet(1.0), speech(0.4), quiet(0.5), speech(0.4), quiet(0.5), speech(0.4), quiet(0.5), speech(1.0), quiet(2.0)].concat();
+        let got = feed(&mut Segmenter::new(), &x);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[1].1 > got[0].1 + RATE / 2);
+    }
+
+    #[test]
+    fn segmenter_ignores_speech_that_never_pauses() {
+        let mut s = Segmenter::new();
+        assert_eq!(feed(&mut s, &[quiet(1.0), speech(30.0)].concat()).len(), 1);
+        // and listens again after it does
+        assert_eq!(feed(&mut s, &[quiet(1.0), speech(0.8), quiet(1.0)].concat()).len(), 1);
+    }
+
+    #[test]
+    fn segmenter_reset_starts_over() {
+        let mut s = Segmenter::new();
+        feed(&mut s, &[quiet(1.0), speech(1.0)].concat());
+        s.reset();
+        let got = feed(&mut s, &[quiet(1.0), speech(0.8), quiet(1.0)].concat());
+        assert_eq!(got.len(), 1);
+        assert!(secs(got[0].1) < 1.6);
     }
 
     #[test]
@@ -402,6 +609,67 @@ mod tests {
             }
             println!("PIPE {wav}: clips {:?}", hits);
         }
+        crate::local_stt::shutdown();
+    }
+    /// Wake eval on a labelled set (`MURMUR_WAKE_SET=set.json`, items {wav, wake, text, ...}):
+    /// `direct` = the whole file through the wake check, `live` = streamed through the segmenter in
+    /// 33 ms chunks like the microphone delivers them, one wake check per clip it hands over.
+    #[test]
+    #[ignore]
+    fn wake_eval() {
+        let Ok(set) = std::env::var("MURMUR_WAKE_SET") else { return };
+        crate::local_stt::init(None);
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(set).unwrap()).unwrap();
+        let vocab = vec!["Hey Murmur".to_string()];
+        // MURMUR_WAKE_CONFIRM=1 adds the second, unprompted decode of clips that matched
+        let confirm = std::env::var_os("MURMUR_WAKE_CONFIRM").is_some();
+        let check = |x: &[f32]| {
+            let a = crate::local_stt::transcribe_wake(x, &vocab).unwrap_or_default();
+            if confirm && match_wake(&a, "Hey Murmur").is_some() {
+                let b = crate::local_stt::transcribe_wake(x, &[]).unwrap_or_default();
+                if !confirm_wake(&b, "Hey Murmur") {
+                    return format!("(vetoed: {b}) {a}");
+                }
+            }
+            a
+        };
+        let (mut np, mut nn, mut dh, mut df, mut lh, mut lf, mut checks, mut ms) = (0, 0, 0, 0, 0, 0, 0, 0u128);
+        let mut first_check = Vec::new();
+        for it in &items {
+            let mut r = hound::WavReader::open(it["wav"].as_str().unwrap()).unwrap();
+            let x: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
+            let wake = it["wake"].as_bool().unwrap();
+            if wake { np += 1 } else { nn += 1 }
+            let direct = check(&x);
+            let d = match_wake(&direct, "Hey Murmur").is_some();
+            // quiet room before and after, at the level the file's own gaps have
+            let room: Vec<f32> = (0..RATE).map(|i| if (i * 7919) % 3 == 0 { 0.0012 } else { -0.0009 }).collect();
+            let stream = [room.clone(), x.clone(), room.clone(), room].concat();
+            let mut seg = Segmenter::new();
+            let (mut live, mut heard, mut fed) = (false, Vec::new(), 0);
+            'stream: for chunk in stream.chunks(528) {
+                fed += chunk.len();
+                for clip in seg.push(chunk) {
+                    let t = std::time::Instant::now();
+                    let h = check(&clip);
+                    ms += t.elapsed().as_millis();
+                    checks += 1;
+                    live = match_wake(&h, "Hey Murmur").is_some();
+                    heard.push(h);
+                    if live {
+                        if wake && x.len() > RATE * 3 { first_check.push((fed - RATE) as f32 / RATE as f32) }
+                        break 'stream;
+                    }
+                }
+            }
+            if wake { dh += d as u32; lh += live as u32 } else { df += d as u32; lf += live as u32 }
+            if (wake && !(d && live)) || (!wake && (d || live)) {
+                println!("{} [{} {} {}] said {:?} direct({d}) {direct:?} live({live}) {heard:?}",
+                    if wake { "MISS " } else { "FALSE" }, it["voice"].as_str().unwrap(), it["rate"], it["cond"].as_str().unwrap(), it["text"].as_str().unwrap());
+            }
+        }
+        let n = first_check.len().max(1) as f32;
+        println!("EVAL direct hits {dh}/{np} false {df}/{nn} | live hits {lh}/{np} false {lf}/{nn} | checks {checks} ({:.2}/file, avg {} ms) | long wake files: hit {:.2} s into the file on average", checks as f32 / items.len() as f32, ms / (checks.max(1) as u128), first_check.iter().sum::<f32>() / n);
         crate::local_stt::shutdown();
     }
 }

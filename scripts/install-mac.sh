@@ -8,7 +8,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
-npx tauri build --bundles app
+npm ci
+bash scripts/fetch-model.sh   # the speech model isn't in the repo; checked by SHA-256
+# No update packages: signing them needs the release key, which only the release workflow has.
+npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 APP=src-tauri/target/release/bundle/macos/Murmur.app
 
 IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development|Developer ID Application/ {print $2; exit}')

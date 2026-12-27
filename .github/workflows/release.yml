@@ -18,50 +18,119 @@ on:
         type: boolean
         default: false
 
-# read-only by default; only the build job (which uploads to the release) can write
+# read-only by default; only the jobs that write the release can
 permissions:
   contents: read
+
+# one run per release at a time
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+# The release stays a draft (invisible to users and to auto-update, which reads releases/latest)
+# until the tests and both builds have passed and `publish` has checked every file.
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_BODY: |
+    **macOS (Apple Silicon):** download the `.dmg`, drag Murmur into Applications and open it from there. First launch: right-click Murmur → Open.
+    **Windows 10/11:** download the `-setup.exe` and run it (per-user, no admin). If SmartScreen appears, click More info → Run anyway.
+    Then follow the setup window: it asks for each permission only when you click it, connects your own Claude or ChatGPT account, and verifies the connection with one test message. Nothing else is downloaded or installed.
 
 jobs:
   # Publishing a tested draft release creates its tag, and that tag push would rebuild every
   # platform into it (a Windows-only release would suddenly get macOS files). Skip tag pushes
-  # whose release already exists.
+  # whose release is already published.
   plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     outputs:
       skip: ${{ steps.check.outputs.skip }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      ref: ${{ steps.check.outputs.ref }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
           # passed as variables, never expanded into the script (a tag name can't inject shell)
           EVENT: ${{ github.event_name }}
-          TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          WINDOWS_ONLY: ${{ inputs.windows_only }}
+          SHA: ${{ github.sha }}
         run: |
-          if [ "$EVENT" = "push" ] && gh release view "$TAG" -R "$REPO" > /dev/null 2>&1; then
-            echo "Release $TAG already exists: nothing to build"
+          draft="$(gh release view "$TAG" -R "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          if [ "$EVENT" = "push" ] && [ "$draft" = "false" ]; then
+            echo "Release $TAG is already published: nothing to build"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+          # An existing tag is what gets built, whatever branch a manual run was started from.
+          ref="$SHA"
+          if gh api "repos/$REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then ref="refs/tags/$TAG"; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          # Installed apps compare versions: a tag without a version bump would reach nobody.
+          version="$(gh api -H "Accept: application/vnd.github.raw+json" "repos/$REPO/contents/src-tauri/tauri.conf.json?ref=${ref#refs/tags/}" | jq -r .version)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tauri.conf.json says $version but the release is $TAG. Bump the version first."
+            exit 1
+          fi
+          # macOS: the runner is Apple Silicon; an explicit --target breaks linking whisper.cpp (___isPlatformVersionAtLeast)
+          mac='{"name":"macOS Apple Silicon","os":"macos-latest","args":""}'
+          win='{"name":"Windows x64","os":"windows-2022","args":""}'
+          if [ "$WINDOWS_ONLY" = "true" ]; then list="$win"; else list="$mac,$win"; fi
+          echo "matrix=[$list]" >> "$GITHUB_OUTPUT"
 
-  build:
+  # One draft, created before the builds, so two builds can't each create their own.
+  release:
     needs: plan
     if: needs.plan.outputs.skip != 'true'
-    name: Build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+      published: ${{ steps.draft.outputs.published }}
+    steps:
+      - id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          found="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')"
+          found="${found%%$'\n'*}"
+          published=false
+          if [ -z "$found" ]; then
+            id="$(gh api -X POST "repos/$REPO/releases" -f tag_name="$TAG" -f name="Murmur $TAG" -f body="$RELEASE_BODY" \
+              -f target_commitish="$SHA" -F draft=true -F prerelease=false --jq .id)"
+          else
+            id="${found% *}"
+            if [ "${found#* }" = "true" ]; then
+              # an earlier attempt's draft: its tag must be created at the commit being built now
+              gh api -X PATCH "repos/$REPO/releases/$id" -f target_commitish="$SHA" > /dev/null
+            else
+              published=true
+            fi
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+
+  # Runs beside the builds; nothing is published unless it passes. (Re-building an already
+  # published release uploads straight into it, so there the build job tests first instead.)
+  test:
+    needs: [plan, release]
+    if: needs.release.outputs.published != 'true'
+    name: Test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        # macOS: the runner is Apple Silicon; an explicit --target breaks linking whisper.cpp (___isPlatformVersionAtLeast)
-        include: ${{ fromJSON(inputs.windows_only && '[{"name":"Windows x64","os":"windows-2022","args":""}]' || '[{"name":"macOS Apple Silicon","os":"macos-latest","args":""},{"name":"Windows x64","os":"windows-2022","args":""}]') }}
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -71,12 +140,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          key: vs2022-portable-cpu
+          shared-key: portable-cpu-thinlto   # restores the cache ci.yml saves on main
+          save-if: false   # a cache saved by a tag run can't be read by the next release
       - name: LLVM for bindgen (whisper.cpp)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install llvm -y --no-progress
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) { choco install llvm -y --no-progress }
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
       # whisper.cpp defaults to GGML_NATIVE, which compiles for the build runner's CPU. The
       # runners have AVX-512, so the app died at launch (0xC000001D illegal instruction) on
@@ -87,16 +157,79 @@ jobs:
         shell: pwsh
         run: |
           "GGML_NATIVE=OFF", "GGML_AVX=ON", "GGML_AVX2=ON", "GGML_FMA=ON", "GGML_F16C=ON", "GGML_AVX512=OFF" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      # Keyed on the script, which names the model and its checksum; the script re-verifies it.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: src-tauri/resources
+          key: speech-model-${{ runner.os }}-${{ hashFiles('scripts/fetch-model.sh') }}
       - name: Bundled speech model
         shell: bash
         run: bash scripts/fetch-model.sh
       - run: npm ci
-      # No release with failing tests: UI lint + onboarding tests, then the Rust unit tests.
       - name: Tests
         shell: bash
         run: |
           npm test
-          cd src-tauri && cargo test --release --locked
+          cd src-tauri && cargo test --release --locked --features tauri/custom-protocol
+
+  build:
+    needs: [plan, release]
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable  # required when pinned to a commit instead of the @stable branch
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          shared-key: portable-cpu-thinlto   # restores the cache ci.yml saves on main
+          save-if: false   # a cache saved by a tag run can't be read by the next release
+      - name: LLVM for bindgen (whisper.cpp)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) { choco install llvm -y --no-progress }
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+      # whisper.cpp defaults to GGML_NATIVE, which compiles for the build runner's CPU. The
+      # runners have AVX-512, so the app died at launch (0xC000001D illegal instruction) on
+      # PCs without it, e.g. 12th-gen Intel laptops. Target AVX2 (Haswell / Zen 1 and newer).
+      # whisper-rs-sys forwards GGML_* env vars to CMake.
+      - name: Portable CPU build of whisper.cpp
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "GGML_NATIVE=OFF", "GGML_AVX=ON", "GGML_AVX2=ON", "GGML_FMA=ON", "GGML_F16C=ON", "GGML_AVX512=OFF" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      # Keyed on the script, which names the model and its checksum; the script re-verifies it.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: src-tauri/resources
+          key: speech-model-${{ runner.os }}-${{ hashFiles('scripts/fetch-model.sh') }}
+      - name: Bundled speech model
+        shell: bash
+        run: bash scripts/fetch-model.sh
+      - run: npm ci
+      # No release with failing tests: a published release is live the moment a file is uploaded.
+      - name: Tests (release already published)
+        if: needs.release.outputs.published == 'true'
+        shell: bash
+        run: |
+          npm test
+          cd src-tauri && cargo test --release --locked --features tauri/custom-protocol
       # macOS signing. A stable signature is what lets macOS keep Murmur's permissions across
       # updates: permissions belong to the signing certificate, not to one build.
       #  1. Developer ID (APPLE_CERTIFICATE...) when the repo has it: signed + notarized.
@@ -155,14 +288,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: Murmur ${{ inputs.tag || github.ref_name }}
-          releaseBody: |
-            **macOS (Apple Silicon):** download the `.dmg`, drag Murmur into Applications and open it from there. First launch: right-click Murmur → Open.
-            **Windows 10/11:** download the `-setup.exe` and run it (per-user, no admin). If SmartScreen appears, click More info → Run anyway.
-            Then follow the setup window: it asks for each permission only when you click it, connects your own Claude or ChatGPT account, and verifies the connection with one test message. Nothing else is downloaded or installed.
-          releaseDraft: ${{ inputs.draft || false }}
-          prerelease: false
+          releaseId: ${{ needs.release.outputs.id }}
+          tagName: ${{ env.TAG }}   # used in latest.json's download links
+          releaseBody: ${{ env.RELEASE_BODY }}   # the notes inside latest.json
           args: ${{ matrix.args }}
       # Fail loudly if the Mac app lacks the microphone entitlement or the stable certificate:
       # without them macOS never shows the mic prompt, or forgets permissions on update.
@@ -182,3 +310,61 @@ jobs:
               || { echo "::error::Murmur.app is not signed with Murmur's certificate"; exit 1; }
           fi
           echo "Signature OK"
+
+  publish:
+    needs: [release, test, build]
+    if: needs.release.outputs.published != 'true' && !inputs.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check every file, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.release.outputs.id }}
+          WINDOWS_ONLY: ${{ inputs.windows_only }}
+        run: |
+          fail() { echo "::error::$1 The release stays a draft. Re-run all jobs."; exit 1; }
+          gh api "repos/$REPO/releases/$ID/assets?per_page=100" --jq '.[] | select(.state == "uploaded" and .size > 0) | "\(.id) \(.name)"' > assets.txt
+          cat assets.txt
+          asset() { awk -v re="$1" '$2 ~ re { print $1; exit }' assets.txt; }
+          need() { [ -n "$(asset "$1")" ] || fail "Missing from the release: $2."; }
+          fetch() { gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$1"; }
+          if [ "$WINDOWS_ONLY" = "true" ] && [ -z "$(asset '[.]dmg$')" ]; then
+            echo "::notice::Windows-only build with no macOS files: left as a draft (publish it by hand if that is intended)"
+            exit 0
+          fi
+          need 'x64-setup[.]exe$' "the Windows installer"
+          need 'x64-setup[.]exe[.]sig$' "the Windows update signature"
+          need '[.]dmg$' "the macOS disk image"
+          need '[.]app[.]tar[.]gz$' "the macOS update package"
+          need '[.]app[.]tar[.]gz[.]sig$' "the macOS update signature"
+          need '^latest[.]json$' "latest.json"
+          fetch "$(asset '^latest[.]json$')" > latest.json
+          [ "v$(jq -r '.version // empty' latest.json | sed 's/^v//')" = "$TAG" ] || fail "latest.json is for another version."
+          # each platform in latest.json must point at a file of this release, with that file's signature
+          for platform in windows-x86_64 darwin-aarch64; do
+            url="$(jq -r --arg p "$platform" '.platforms[$p].url // empty' latest.json)"
+            [ -n "$url" ] || fail "latest.json has no $platform entry."
+            file="${url##*/}"
+            [ "$url" = "https://github.com/$REPO/releases/download/$TAG/$file" ] || fail "latest.json: unexpected $platform link $url."
+            grep -qF " $file" assets.txt || fail "latest.json: $file is not in the release."
+            sig="$(asset "^${file//./[.]}[.]sig\$")"
+            [ -n "$sig" ] || fail "No signature file for $file."
+            [ "$(jq -r --arg p "$platform" '.platforms[$p].signature' latest.json)" = "$(fetch "$sig")" ] \
+              || fail "latest.json: the $platform signature does not match $file."
+          done
+          gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -f make_latest=legacy > /dev/null
+          echo "Published $TAG"
+
+  # Point the website's fallback download links at this release. Drafts are pinned when they are
+  # published (website-links.yml listens for that).
+  website:
+    needs: [release, build, publish]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.release.outputs.published == 'true') }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/website-links.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}

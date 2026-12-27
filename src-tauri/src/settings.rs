@@ -50,16 +50,20 @@ pub struct Settings {
     /// Hands-free start by voice ("Hey Murmur"). Keeps the mic open while on.
     pub wake_word: bool,
     pub wake_phrase: String,
-    /// Hands-free: how long a pause after speech ends the take (ms). Live chats (and takes started
-    /// by the wake word) use at most `LIVE_PAUSE_MS`. The stop button ends a take at once.
+    /// Hands-free: how long a pause after speech ends the take (ms), the same everywhere. The stop
+    /// button or the shortcut ends a take at once.
     pub end_pause_ms: u32,
     /// Prompt Mode: end prompts by inviting the assistant to ask up to 3 clarifying questions.
     /// Off (or the speaker saying "no questions"): prompts tell it to proceed on stated assumptions.
     pub prompt_questions: bool,
+    /// Which one-time migrations this file has had (see `migrated`). Its own field default: a file
+    /// written before the field existed must read as 0, not as the current revision.
+    #[serde(default)]
+    pub settings_rev: u32,
 }
 
-/// Pause that ends a hands-free take in a live conversation (chat apps, wake word).
-pub const LIVE_PAUSE_MS: u32 = 700;
+/// Current settings revision.
+pub const SETTINGS_REV: u32 = 1;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -86,8 +90,9 @@ impl Default for Settings {
             last_version: String::new(),
             wake_word: false,
             wake_phrase: "Hey Murmur".into(),
-            end_pause_ms: 1000,
+            end_pause_ms: 3000,
             prompt_questions: true,
+            settings_rev: SETTINGS_REV,
         }
     }
 }
@@ -112,6 +117,18 @@ pub fn normalize_wake_phrase(p: &str) -> String {
 }
 
 impl Settings {
+    /// One-time changes to a settings file from an older version. Call once on load, before
+    /// `normalized`.
+    pub fn migrated(mut self) -> Self {
+        // rev 1: the old defaults (1 and 1.5 s) cut people off, so they become 3 s; any other value
+        // was picked by the user and stays
+        if self.settings_rev < 1 && matches!(self.end_pause_ms, 1000 | 1500) {
+            self.end_pause_ms = 3000;
+        }
+        self.settings_rev = SETTINGS_REV;
+        self
+    }
+
     /// Cleans settings before they are saved and used: unknown choices fall back to the default,
     /// text fields are trimmed, empty model names use the default model, the Dictionary loses
     /// blanks and duplicates, and the wake phrase and pause are kept in range.
@@ -139,6 +156,8 @@ impl Settings {
         self.context_styles.retain(|_, v| v == "main" || STYLES.contains(&v.as_str()));
         self.wake_phrase = normalize_wake_phrase(&self.wake_phrase);
         self.end_pause_ms = self.end_pause_ms.clamp(END_PAUSE_RANGE.0, END_PAUSE_RANGE.1);
+        // whatever is saved from now on is current (a page that leaves the field out sends 0)
+        self.settings_rev = SETTINGS_REV;
         self
     }
 }
@@ -283,5 +302,25 @@ mod tests {
         assert_eq!(Settings { end_pause_ms: 60_000, ..Default::default() }.normalized().end_pause_ms, END_PAUSE_RANGE.1);
         assert_eq!(normalize_wake_phrase("  , "), "Hey Murmur");
         assert_eq!(normalize_wake_phrase("Okay   Murmur"), "Okay Murmur");
+    }
+
+    fn from_file(json: &str) -> Settings {
+        serde_json::from_str::<Settings>(json).unwrap().migrated().normalized()
+    }
+
+    #[test]
+    fn old_short_pause_becomes_three_seconds_once() {
+        let s = from_file(r#"{"end_pause_ms":1000}"#);
+        assert_eq!((s.end_pause_ms, s.settings_rev), (3000, SETTINGS_REV));
+        assert_eq!(from_file("{}").end_pause_ms, 3000);
+        assert_eq!(from_file(r#"{"end_pause_ms":5000}"#).end_pause_ms, 5000);
+        // any other old value was the user's choice
+        assert_eq!(from_file(r#"{"end_pause_ms":2200}"#).end_pause_ms, 2200);
+        assert_eq!(from_file(r#"{"end_pause_ms":600}"#).end_pause_ms, 600);
+        // chosen after the migration: kept
+        assert_eq!(from_file(r#"{"end_pause_ms":1500,"settings_rev":1}"#).end_pause_ms, 1500);
+        // saved, then loaded again: nothing changes a second time
+        let saved = serde_json::to_string(&Settings { end_pause_ms: 1500, settings_rev: 0, ..Default::default() }.normalized()).unwrap();
+        assert_eq!(from_file(&saved).end_pause_ms, 1500);
     }
 }

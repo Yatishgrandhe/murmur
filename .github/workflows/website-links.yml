@@ -1,0 +1,62 @@
+name: Website download links
+
+# Keeps the website's fallback download links (website/src/pinned-release.json) on the newest
+# release: commits the new installer names and sizes to main, which redeploys the site.
+#  - called by release.yml once a non-draft release has its installers
+#  - runs when a draft release is published by hand (releases made by release.yml itself
+#    don't fire this event: GitHub doesn't start workflows from GITHUB_TOKEN events)
+#  - or run it by hand for any tag
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to pin the website's download links to, e.g. v0.7.6
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-links
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Pin the release's installers
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # passed as a variable, never expanded into the script
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: node scripts/pin-website-release.mjs "$TAG"
+      - name: Commit to main
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          if git diff --quiet; then echo "No change"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Website: pin download fallback to $TAG"
+          for i in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          exit 1
