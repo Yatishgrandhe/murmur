@@ -10,8 +10,10 @@ pub mod chatgpt_stt;
 pub mod cli;
 pub mod local_stt;
 pub mod llm;
+pub mod memory;
 pub mod paste;
 pub mod perms;
+pub mod research;
 pub mod selection;
 pub mod settings;
 pub mod setup;
@@ -97,6 +99,11 @@ pub struct Core {
     history: Mutex<Vec<HistoryItem>>,
     registered: Mutex<Option<String>>,
     vibrancy: Mutex<bool>,
+    /// The pill's Research button: whether this take has one, whether it was pressed (on or off),
+    /// and whether the search under way was skipped.
+    research_offered: std::sync::atomic::AtomicBool,
+    research: Mutex<Option<bool>>,
+    research_skipped: std::sync::atomic::AtomicBool,
     /// Self-test: recorded audio used instead of the microphone.
     test_audio: Mutex<Option<(Vec<f32>, u32)>>,
     /// While a take started by the wake word is open: the wake loop's audio goes here.
@@ -123,6 +130,8 @@ struct Phase {
     text: Option<String>,
     detail: Option<String>,
     hands_free: bool,
+    /// While listening: the state of the Research button, if this take has one.
+    research: Option<bool>,
 }
 
 /// Bumped on every phase change; a scheduled dismiss only fires if nothing newer was shown.
@@ -149,14 +158,15 @@ fn emit_phase(app: &AppHandle, phase: &'static str, text: Option<String>, detail
         });
     }
     // the pill is click-through except while there is something to stop
-    let active = matches!(phase, "listening" | "transcribing" | "rewriting");
+    let active = matches!(phase, "listening" | "transcribing" | "rewriting" | "researching");
     if let Some(w) = app.get_webview_window("overlay") {
         let _ = w.set_ignore_cursor_events(!active);
     }
     if let Some(item) = DICTATE_ITEM.get() {
         let _ = item.set_text(if active { "Stop Dictation" } else { "Start Dictation" });
     }
-    let _ = app.emit("phase", Phase { phase, text, detail, hands_free });
+    let research = (phase == "listening").then(|| core(app)).filter(|c| c.research_offered.load(std::sync::atomic::Ordering::SeqCst)).map(|c| c.research.lock().unwrap_or(false));
+    let _ = app.emit("phase", Phase { phase, text, detail, hands_free, research });
 }
 
 /// The tray's Start/Stop Dictation item (its label follows the phase).
@@ -197,6 +207,18 @@ fn abort(app: &AppHandle, c: &Arc<Core>) {
 #[tauri::command]
 fn stop_dictation(app: AppHandle) {
     stop(&app);
+}
+
+/// The pill's Research button: look the problem up on the web before the prompt is pasted.
+#[tauri::command]
+fn set_research(c: CoreRef, on: bool) {
+    *c.research.lock() = Some(on);
+}
+
+/// The pill's Skip button: paste the prompt without waiting for the research.
+#[tauri::command]
+fn skip_research(c: CoreRef) {
+    c.research_skipped.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 // ───────────────────────────── dictation state machine ─────────────────────────────
@@ -376,6 +398,9 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool, wake: Option<WakeAudi
             })
         }
     };
+    c.research_offered.store(s.style == "prompt" && s.research != "off" && research::available(&s.provider), std::sync::atomic::Ordering::SeqCst);
+    c.research_skipped.store(false, std::sync::atomic::Ordering::SeqCst);
+    *c.research.lock() = std::env::var_os("MURMUR_SELFTEST_RESEARCH").map(|_| true);
     emit_phase(app, "listening", None, target_label(&front, &s.style), hands_free);
     if std::env::var_os("MURMUR_SELFTEST").is_none() {
         let _ = app.global_shortcut().register("Escape");
@@ -580,7 +605,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
             Ok(t) if !t.trim().is_empty() => {
                 let prov = s.provider.clone();
                 std::thread::spawn(move || setup::mark_verified(&prov, account_for(&prov)));
-                return type_and_record(app, c, s, raw, t, used, None, seconds, t0, target, run);
+                return type_and_record(app, c, s, raw, t, used, None, seconds, t0, target, run, Extras::default());
             }
             Ok(_) => warning = Some("The AI returned nothing, so the selection wasn't changed.".to_string()),
             Err(e) => {
@@ -601,6 +626,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         *c.last_active.lock() = Instant::now();
         return;
     }
+    let mut extras = Extras::default();
     let text = match pending {
         Ok(p) if p.is_off() => {
             used = "off".into();
@@ -612,11 +638,56 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
                 t
             }
             None => {
-                emit_phase(app, "rewriting", Some(raw.clone()), Some(if s.style == "prompt" { format!("prompt:{}", llm::provider_label(&s.provider)) } else { llm::provider_label(&s.provider).into() }), false);
-                p.finish_with(&raw, &llm::message_for(&s.style, &raw)).map(|t| llm::scrub(&t, &raw)).map(|t| {
+                let prompt = s.style == "prompt";
+                let now = now_ms();
+                let earlier: Vec<HistoryItem> = if prompt && s.link_context { memory::related(&c.history.lock(), &raw, &s.provider, now).into_iter().cloned().collect() } else { vec![] };
+                extras.linked = earlier.len();
+                let button = *c.research.lock();
+                let research = (prompt && research::wanted(s, button, &raw)).then(|| {
+                    let (s, raw, c, earlier) = (s.clone(), raw.clone(), c.clone(), earlier.first().map(|h| h.raw.clone()));
+                    std::thread::spawn(move || {
+                        research::run(&s, &raw, earlier.as_deref(), || run_id(&c) != run || c.research_skipped.load(std::sync::atomic::Ordering::SeqCst))
+                    })
+                });
+                if prompt {
+                    report("prompt", serde_json::json!({"linked": earlier.len(), "link_ms": now_ms() - now, "research": research.is_some(), "button": button}));
+                }
+                let label = llm::provider_label(&s.provider);
+                emit_phase(app, "rewriting", Some(raw.clone()), Some(match (prompt, earlier.len()) {
+                    (false, _) => label.into(),
+                    (true, 0) => format!("prompt:{label}"),
+                    (true, n) => format!("prompt:{label}, using {n} earlier prompt{}", if n == 1 { "" } else { "s" }),
+                }), false);
+                let message = llm::message_with(&s.style, &raw, &memory::context_block(&earlier.iter().collect::<Vec<_>>(), now), research.is_some());
+                let written = p.finish_with(&raw, &message).map(|t| llm::scrub(&t, &raw)).map(|t| {
                     // Prompt Mode with questions off, or "no questions" said aloud: no question line, whatever the model wrote
                     if s.style == "prompt" && (!s.prompt_questions || llm::forbids_questions(&raw)) { llm::strip_questions(&t) } else { t }
-                }).inspect(|_| {
+                });
+                // no prompt to put them under: don't keep the search running
+                if written.is_err() {
+                    c.research_skipped.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let written = written.map(|t| match research {
+                    Some(search) => {
+                        if !search.is_finished() && run_id(c) == run {
+                            emit_phase(app, "researching", None, None, false);
+                        }
+                        match search.join() {
+                            Ok(Ok(found)) => {
+                                let skipped = c.research_skipped.load(std::sync::atomic::Ordering::SeqCst);
+                                if found.is_empty() && !skipped && (button == Some(true) || research::asked_for(&raw)) {
+                                    warning = Some("Research found nothing useful, so this is the prompt alone.".into());
+                                }
+                                extras.findings = found;
+                            }
+                            Ok(Err(why)) => warning = Some(format!("No research in this prompt: {why}.")),
+                            Err(_) => warning = Some("No research in this prompt: it stopped unexpectedly.".into()),
+                        }
+                        research::attach(&t, &extras.findings)
+                    }
+                    None => t,
+                });
+                written.inspect(|_| {
                     let prov = s.provider.clone();
                     std::thread::spawn(move || setup::mark_verified(&prov, account_for(&prov)));
                 }).unwrap_or_else(|e| {
@@ -636,12 +707,19 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         }
     };
 
-    type_and_record(app, c, s, raw, text, used, warning, seconds, t0, target, run);
+    type_and_record(app, c, s, raw, text, used, warning, seconds, t0, target, run, extras);
+}
+
+/// What Prompt Mode added to a prompt, for History.
+#[derive(Default)]
+struct Extras {
+    linked: usize,
+    findings: Vec<String>,
 }
 
 /// Types (or copies) the final text into the app the dictation began in and adds it to history.
 #[allow(clippy::too_many_arguments)]
-fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant, target: &apps::Frontmost, run: u64) {
+fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant, target: &apps::Frontmost, run: u64, extras: Extras) {
     if run_id(c) != run {
         report("result", serde_json::json!({"stopped": true}));
         return; // the stop button was pressed while this was being written: paste nothing
@@ -688,7 +766,7 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
     emit_phase(app, "done", Some(text.clone()), detail, false);
 
     *c.last_active.lock() = Instant::now();
-    let item = HistoryItem { ts: now_ms(), raw, text, provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone() };
+    let item = HistoryItem { ts: now_ms(), raw, text, provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone(), linked: extras.linked, findings: extras.findings };
     let mut h = c.history.lock();
     h.insert(0, item);
     h.truncate(500);
@@ -957,7 +1035,7 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
         on_release(&app);
     }
     let t = Instant::now();
-    while *c.mode.lock() != Mode::Idle && t.elapsed() < Duration::from_secs(60) {
+    while *c.mode.lock() != Mode::Idle && t.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(20));
     }
     report("pipeline", serde_json::json!({"finished_ms": t.elapsed().as_millis() as u64, "mode": format!("{:?}", *c.mode.lock())}));
@@ -1452,6 +1530,9 @@ pub fn run() {
         history: Mutex::new(history),
         registered: Mutex::new(None),
         vibrancy: Mutex::new(false),
+        research_offered: Default::default(),
+        research: Mutex::new(None),
+        research_skipped: Default::default(),
         test_audio: Mutex::new(None),
         wake_tx: Mutex::new(None),
         keep_quiet_take: Default::default(),
@@ -1509,6 +1590,8 @@ pub fn run() {
             pause_shortcut,
             ui_report,
             stop_dictation,
+            set_research,
+            skip_research,
             quit
         ])
         .on_window_event(|w, ev| {

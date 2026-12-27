@@ -163,11 +163,21 @@ pub fn prompt_mode(transcript: &str) -> PromptMode {
 /// The user message for a rewrite. Prompt Mode adds the app's hints: the guessed mode, and
 /// whether the speaker said not to ask questions.
 pub fn message_for(style: &str, transcript: &str) -> String {
+    message_with(style, transcript, "", false)
+}
+
+/// `message_for`, plus the earlier prompts linked to this one (`memory::context_block`) and whether
+/// research findings will be added under the prompt.
+pub fn message_with(style: &str, transcript: &str, earlier: &str, researching: bool) -> String {
     let mut m = user_message(transcript);
     if style == "prompt" {
         m.push_str(&format!("\n<mode>{}</mode>", prompt_mode(transcript).as_str()));
         if forbids_questions(transcript) {
             m.push_str("\n<questions>none: the speaker said not to ask questions. The prompt must say so and must not invite any clarifying questions.</questions>");
+        }
+        m.push_str(earlier);
+        if researching {
+            m.push_str("\n<research>The app is searching the web for this and adds what it finds under your prompt. Don't write a findings section, don't invent findings and don't mention this.</research>");
         }
         // said again next to the words: with only the system prompt, a small model sometimes carried
         // out the request, or argued with the notes the CLI adds, instead of writing the prompt
@@ -588,7 +598,7 @@ pub fn api_model(s: &Settings) -> String {
 const CODEX_OFF: [&str; 7] = ["shell_tool", "unified_exec", "apps", "plugins", "browser_use", "in_app_browser", "view_image"];
 
 /// `codex features list`, asked once per run of the app (about 0.1 s).
-fn codex_features(bin: &std::path::Path) -> Option<&'static str> {
+pub(crate) fn codex_features(bin: &std::path::Path) -> Option<&'static str> {
     static LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     if LIST.get().is_none() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -607,7 +617,7 @@ fn codex_features(bin: &std::path::Path) -> Option<&'static str> {
 /// `--disable` flags for the tools this Codex has: an unknown feature name is a hard error there, so
 /// an older or newer Codex only gets the names it lists. If the list can't be read they are all
 /// passed: a failed rewrite (the raw words are pasted) beats a tool left on.
-fn codex_disable_args(features: Option<&str>) -> Vec<&'static str> {
+pub(crate) fn codex_disable_args(features: Option<&str>) -> Vec<&'static str> {
     let known = |f: &str| features.is_none_or(|l| l.lines().any(|line| line.split_whitespace().next() == Some(f)));
     CODEX_OFF.iter().filter(|f| known(f)).flat_map(|f| ["--disable", *f]).collect()
 }
@@ -632,14 +642,14 @@ pub enum Pending {
     },
 }
 
-fn tmp_file(tag: &str) -> PathBuf {
+pub(crate) fn tmp_file(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     std::env::temp_dir().join(format!("murmur-{tag}-{}-{nanos}.txt", std::process::id()))
 }
 
 /// Streams stdout line by line so a finished answer can be used before the CLI exits.
 /// Lossy: one line that isn't valid UTF-8 must not end the stream (and with it the answer).
-fn line_reader(r: impl Read + Send + 'static) -> Receiver<String> {
+pub(crate) fn line_reader(r: impl Read + Send + 'static) -> Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut r = BufReader::new(r);
@@ -668,7 +678,7 @@ pub struct Tail(Arc<Mutex<Vec<u8>>>);
 impl Tail {
     const MAX: usize = 8 * 1024;
 
-    fn spawn(mut r: impl Read + Send + 'static) -> Tail {
+    pub(crate) fn spawn(mut r: impl Read + Send + 'static) -> Tail {
         let tail = Tail::default();
         let t = tail.clone();
         std::thread::spawn(move || {

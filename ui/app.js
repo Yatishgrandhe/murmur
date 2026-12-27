@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 
 // ───────── bridge (with a mock so the UI can be previewed in a browser) ─────────
 const mock = (() => {
-  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 3000, prompt_questions: true, onboarded: !location.hash.includes('onboard') };
+  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 3000, prompt_questions: true, link_context: true, research: 'button', onboarded: !location.hash.includes('onboard') };
   const now = Date.now();
   const history = [
     { ts: now - 6e4, raw: 'um so can you send me the the report by friday no sorry thursday thanks', text: 'Can you send me the report by Thursday? Thanks!', provider: 'claude', seconds: 5.2, ms: 1180 },
@@ -152,7 +152,7 @@ function itemHTML(i) {
   return `<div class="item" data-ts="${i.ts}">
     <p>${esc(i.text)}</p>
     ${changed ? `<p class="raw">${esc(i.raw)}</p>` : ''}
-    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(HIST_STYLE[i.style] || i.style) : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
+    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(HIST_STYLE[i.style] || i.style) : ''}</span>` : ''}${i.linked ? `<span>${i.linked} earlier prompt${i.linked > 1 ? 's' : ''} linked</span>` : ''}${i.findings?.length ? `<span>${i.findings.length} finding${i.findings.length > 1 ? 's' : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
     <div class="acts"><button class="btn icon" data-copy title="Copy"><i data-i="copy"></i></button><button class="btn icon" data-del title="Delete"><i data-i="trash"></i></button></div>
   </div>`;
 }
@@ -165,6 +165,7 @@ document.addEventListener('click', async e => {
 
 // ───────── AI ─────────
 function renderProviders() {
+  paintResearch();
   $('#providers').innerHTML = Object.entries(PROV).map(([id, p]) => `
     <button class="prov ${st.settings.provider === id ? 'on' : ''}" data-p="${id}">
       <span class="st ${provState(id)}"></span>
@@ -395,6 +396,14 @@ $('#wakeWord').onchange = async e => {
   if (e.target.checked && !(await enableWake())) { e.target.checked = false; return toast(WAKE_MIC_NOTE()); }
   if (await save({ wake_word: e.target.checked })) { $('#wakeRow').classList.toggle('hidden', !e.target.checked); toast(e.target.checked ? `Say "${st.settings.wake_phrase}" to start` : 'Wake word off'); } };
 $('#promptQuestions').onchange = e => save({ prompt_questions: e.target.checked });
+$('#linkContext').onchange = e => save({ link_context: e.target.checked });
+$('#research').onchange = e => save({ research: e.target.value });
+// only the plan sign-ins can search the web
+function paintResearch() {
+  const can = ['claude', 'codex'].includes(st.settings.provider);
+  $('#research').value = st.settings.research || 'button'; $('#research').disabled = !can;
+  $('#researchNote').textContent = can ? '' : ' Needs a Claude or ChatGPT plan as your AI.';
+}
 // The quiet pause that ends a hands-free take. A saved value that isn't in the list is added to it,
 // so the select never shows up blank.
 const pauseMs = () => st.settings.end_pause_ms || 3000;
@@ -758,7 +767,7 @@ async function checkInstallers() {
 function renderAll() {
   paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderAppStyles(); renderUpdate(); renderSpeech(); renderChips(); renderHistory(); renderStatus(); renderPerm();
   $('#sounds').checked = st.settings.sounds; $('#restore').checked = st.settings.restore_clipboard; $('#autostart').checked = st.launchAtLogin;
-  $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word); paintPause(); $('#promptQuestions').checked = st.settings.prompt_questions !== false;
+  $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word); paintPause(); $('#promptQuestions').checked = st.settings.prompt_questions !== false; $('#linkContext').checked = st.settings.link_context !== false; paintResearch();
 }
 const bootStart = performance.now();
 function dismissSplash() {

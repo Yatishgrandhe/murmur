@@ -9,7 +9,7 @@ const open = [];
 afterEach(() => { while (open.length) open.pop().close(); });
 
 function boot() {
-  const calls = [], handlers = {}, reports = [];
+  const calls = [], sent = [], handlers = {}, reports = [];
   const html = readFileSync(new URL('overlay.html', UI), 'utf8').replace(/<script src="overlay\.js"><\/script>/, '');
   const w = new JSDOM(html, { url: 'http://localhost/overlay.html', runScripts: 'outside-only', pretendToBeVisual: true }).window;
   open.push(w);
@@ -18,7 +18,7 @@ function boot() {
   let now = 1000;
   w.performance.now = () => now;
   w.__TAURI__ = {
-    core: { invoke: async (cmd, args) => { calls.push(cmd); if (cmd === 'ui_report') reports.push(args); } },
+    core: { invoke: async (cmd, args) => { calls.push(cmd); sent.push([cmd, args]); if (cmd === 'ui_report') reports.push(args); } },
     event: { listen: async (ev, fn) => { handlers[ev] = fn; } },
   };
   w.eval(readFileSync(new URL('overlay.js', UI), 'utf8'));
@@ -26,6 +26,8 @@ function boot() {
   return {
     w, $,
     reports: () => reports,
+    sent: cmd => sent.filter(([c]) => c === cmd).map(([, a]) => a),
+    down: sel => $(sel).dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true, cancelable: true })),
     emit: (ev, payload) => handlers[ev]({ payload }),
     phase: (phase, extra = {}) => handlers.phase({ payload: { phase, ...extra } }),
     wait: ms => { now += ms; },
@@ -36,8 +38,8 @@ function boot() {
   };
 }
 
-test('the stop button is there in all three active phases, and one press stops', () => {
-  for (const phase of ['listening', 'transcribing', 'rewriting']) {
+test('the stop button is there in every active phase, and one press stops', () => {
+  for (const phase of ['listening', 'transcribing', 'rewriting', 'researching']) {
     const ui = boot();
     ui.phase(phase);
     assert.ok(ui.$('#row #stop'), `no stop button while ${phase}`);
@@ -142,4 +144,32 @@ test('the waves keep drawing in every listening state, with and without an app l
   }
   assert.ok(drawn > 0, 'nothing was drawn');
   assert.deepEqual(bad, []);
+});
+
+test('the Research button shows only when offered, toggles, and keeps its state', () => {
+  const ui = boot();
+  ui.phase('listening', { research: null });
+  assert.equal(ui.$('#research'), null);
+  ui.phase('listening', { research: false, detail: 'Prompt · Claude' });
+  assert.equal(ui.$('#research').getAttribute('aria-pressed'), 'false');
+  assert.equal(ui.$('.app').nextElementSibling.id, 'timer', 'the waves still end at the timer');
+  ui.down('#research');
+  assert.equal(ui.$('#research').getAttribute('aria-pressed'), 'true');
+  ui.phase('listening', { research: true, hands_free: true });
+  assert.equal(ui.$('#research').getAttribute('aria-pressed'), 'true');
+  ui.down('#research');
+  assert.deepEqual(ui.sent('set_research').map(a => a.on), [true, false]);
+  assert.equal(ui.stops(), 0);
+  assert.ok(parseInt(ui.$('#pill').style.getPropertyValue('--w'), 10) <= 500);
+});
+
+test('Skip pastes without research and does not cancel', () => {
+  const ui = boot();
+  ui.phase('rewriting', { detail: 'prompt:Claude, using 2 earlier prompts' });
+  assert.match(ui.$('#row').textContent, /Writing prompt.*with Claude, using 2 earlier prompts/);
+  ui.phase('researching');
+  ui.down('#skip');
+  assert.equal(ui.sent('skip_research').length, 1);
+  assert.equal(ui.$('#skip').disabled, true);
+  assert.equal(ui.stops(), 0);
 });
