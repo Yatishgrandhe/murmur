@@ -19,6 +19,9 @@ if ($LASTEXITCODE -ne 0) { throw "Couldn't download the speech model." }
 # (The override goes in a file because Windows PowerShell strips the quotes from inline JSON.)
 $override = Join-Path $env:TEMP "murmur-local-build.json"
 Set-Content -Path $override -Encoding ascii -Value '{"bundle":{"createUpdaterArtifacts":false}}'
+# without these the cmake crate builds whisper.cpp unoptimised, about ten times slower
+$env:CMAKE_C_FLAGS_RELEASE = "-MD -O2 -Ob2 -DNDEBUG -utf-8"
+$env:CMAKE_CXX_FLAGS_RELEASE = "-MD -O2 -Ob2 -DNDEBUG -utf-8 -EHsc"
 npx tauri build --bundles nsis --config $override
 
 $installer = Get-ChildItem "src-tauri\target\release\bundle\nsis\*-setup.exe" |

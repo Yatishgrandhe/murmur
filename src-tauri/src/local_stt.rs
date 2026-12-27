@@ -394,6 +394,9 @@ mod bench {
                 let t = std::time::Instant::now();
                 let out = super::transcribe(&x, &[]).unwrap();
                 println!("{:.1}s audio -> {} ms: {out}", x.len() as f32 / 16000.0, t.elapsed().as_millis());
+                if let Some(max) = std::env::var("MURMUR_MAX_MS").ok().and_then(|v| v.parse::<u128>().ok()) {
+                    assert!(t.elapsed().as_millis() <= max, "slower than {max} ms: is whisper.cpp built with optimisation?");
+                }
             }
         }
         super::shutdown();
