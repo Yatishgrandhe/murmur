@@ -37,6 +37,26 @@ function addStop(label) {
   stopBtn.setAttribute('aria-label', label);
   row.appendChild(stopBtn);
 }
+// Prompt Mode's Research button (on/off while listening) and the Skip button while it searches.
+// The app is told the state asked for, not "toggle", so a repeated press can't leave the two out of step.
+const pressable = (btn, act) => {
+  btn.type = 'button'; btn.className = 'chip fade-in';
+  btn.addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); if (!e.button) act(); });
+  btn.onclick = e => { if (!e.detail) act(); };          // keyboard / assistive tech only
+  return btn;
+};
+function addResearch(on) {
+  const b = pressable(document.createElement('button'), () => { on = !on; paint(); T?.core.invoke('set_research', { on }).catch(() => { on = !on; paint(); }); });
+  const paint = () => { b.setAttribute('aria-pressed', on); b.title = on ? 'Will search the web first and add the findings' : 'Search the web first and add the findings to the prompt'; };
+  b.id = 'research';
+  b.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.2"/><path d="m10.2 10.2 3.3 3.3"/></svg>Research';
+  paint(); row.appendChild(b);
+}
+function addSkip() {
+  const b = pressable(document.createElement('button'), () => { b.disabled = true; T?.core.invoke('skip_research').catch(() => { b.disabled = false; }); });
+  b.id = 'skip'; b.textContent = 'Skip'; b.title = 'Paste the prompt without research';
+  row.appendChild(b);
+}
 // 0..1: how much of the quiet pause has passed (0 while speaking); at 1 the take ends by itself
 function setQuiet(q) {
   const f = Number.isFinite(q) ? Math.min(1, Math.max(0, q)) : 0;
@@ -48,12 +68,12 @@ const esc = s => s.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','
 // Width the pill needs for the row's current content. The row is temporarily sized to max-content so
 // its natural width (content + 18px side padding) is measured. offsetWidth is layout-only, so it is not
 // skewed by the pill's hidden-state scale transform (getBoundingClientRect would be).
-const MIN_W = 150, MAX_W = 420;
-function fitWidth() {
+const MIN_W = 150, MAX_W = 420, WIDE_W = 500;   // WIDE_W: with the Research button, or the linked prompts, in the row
+function fitWidth(max = MAX_W) {
   row.style.width = 'max-content';
   const need = row.offsetWidth;
   row.style.width = '';
-  return Math.min(MAX_W, Math.max(MIN_W, need));
+  return Math.min(max, Math.max(MIN_W, need));
 }
 
 function show(width) {
@@ -79,7 +99,7 @@ function render(p) {
   gen++;
   row.classList.remove('shake');
   if (p.phase !== 'listening') setQuiet(0);
-  if (mode === 'listen' && (p.phase === 'transcribing' || p.phase === 'rewriting')) blockStop(500);
+  if (mode === 'listen' && (p.phase === 'transcribing' || p.phase === 'rewriting' || p.phase === 'researching')) blockStop(500);
   switch (p.phase) {
     case 'listening': {
       const fresh = mode !== 'listen';
@@ -90,13 +110,15 @@ function render(p) {
       // hands-free gets a small lock glyph next to the rec dot; the waves start after it (never underneath)
       row.innerHTML = `<span class="rec"></span>${handsFree ? '<svg class="lock fade-in" viewBox="0 0 16 16" aria-label="Hands-free"><rect x="3.5" y="7" width="9" height="7" rx="2" fill="currentColor"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>' : ''}${app ? `<span class="app fade-in" title="${esc(app)}">${esc(app)}</span>` : ''}<span class="timer" id="timer">0:00</span>`;
       timerEl = document.getElementById('timer');
+      const research = typeof p.research === 'boolean';
+      if (research) addResearch(p.research);
       addStop('Stop');
       canvas.style.opacity = 1;
       aura.className = 'aura on';
       // the pill grows by the app label's width, so the waves and timer keep their room
       const label = row.querySelector('.app');
       const extra = label ? Math.min(130, label.offsetWidth || Math.ceil(app.length * 6)) + 10 : 0;
-      show(Math.min(MAX_W, (handsFree ? 286 : 270) + extra));
+      show(Math.min(research ? WIDE_W : MAX_W, (handsFree ? 286 : 270) + extra + (research ? 98 : 0)));
       break;
     }
     case 'transcribing':
@@ -114,6 +136,14 @@ function render(p) {
       const who = kind ? d.slice(kind.length + 1) : (d || 'AI');
       const what = kind === 'prompt' ? 'Writing prompt' : kind === 'edit' ? 'Editing selection' : 'Polishing';
       row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">${what}</span><span class="sub fade-in">with ${esc(who)}</span>`;
+      addStop('Cancel');
+      show(fitWidth(WIDE_W));
+      break;
+    case 'researching':
+      mode = 'think';
+      canvas.style.opacity = .35;
+      row.innerHTML = `${sparkSVG}<span class="label shimmer fade-in">Researching</span><span class="sub fade-in">prompt is ready</span>`;
+      addSkip();
       addStop('Cancel');
       show(fitWidth());
       break;

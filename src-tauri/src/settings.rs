@@ -56,6 +56,11 @@ pub struct Settings {
     /// Prompt Mode: end prompts by inviting the assistant to ask up to 3 clarifying questions.
     /// Off (or the speaker saying "no questions"): prompts tell it to proceed on stated assumptions.
     pub prompt_questions: bool,
+    /// Prompt Mode: link earlier prompts about the same problem (from History) into a new one.
+    pub link_context: bool,
+    /// Prompt Mode web research: "button" (a Research button on the pill), "auto" (also by itself
+    /// when the problem needs facts from the web) or "off".
+    pub research: String,
     /// Which one-time migrations this file has had (see `migrated`). Its own field default: a file
     /// written before the field existed must read as 0, not as the current revision.
     #[serde(default)]
@@ -92,6 +97,8 @@ impl Default for Settings {
             wake_phrase: "Hey Murmur".into(),
             end_pause_ms: 3000,
             prompt_questions: true,
+            link_context: true,
+            research: "button".into(),
             settings_rev: SETTINGS_REV,
         }
     }
@@ -101,6 +108,7 @@ impl Default for Settings {
 pub const PROVIDERS: [&str; 5] = ["claude", "codex", "anthropic", "openai", "off"];
 pub const STYLES: [&str; 6] = ["clean", "polished", "casual", "email", "prompt", "custom"];
 pub const VOICES: [&str; 3] = ["local", "chatgpt", "system"];
+pub const RESEARCH: [&str; 3] = ["button", "auto", "off"];
 /// Longest wake phrase, in words (the settings page says 1–4).
 pub const WAKE_MAX_WORDS: usize = 4;
 /// Range for the hands-free end-of-speech pause.
@@ -146,6 +154,7 @@ impl Settings {
         pick(&mut self.provider, &PROVIDERS, &d.provider);
         pick(&mut self.style, &STYLES, &d.style);
         pick(&mut self.voice, &VOICES, &d.voice);
+        pick(&mut self.research, &RESEARCH, &d.research);
         or_default(&mut self.language, "auto");
         or_default(&mut self.claude_model, &d.claude_model);
         self.codex_model = self.codex_model.trim().to_string();
@@ -170,7 +179,7 @@ pub fn default_shortcut() -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HistoryItem {
     pub ts: u64,
     pub raw: String,
@@ -183,6 +192,11 @@ pub struct HistoryItem {
     pub app: String,
     #[serde(default)]
     pub style: String,
+    /// Prompt Mode: how many earlier prompts were linked, and what research found.
+    #[serde(default)]
+    pub linked: usize,
+    #[serde(default)]
+    pub findings: Vec<String>,
 }
 
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {

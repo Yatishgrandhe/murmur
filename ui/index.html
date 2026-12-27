@@ -93,6 +93,11 @@
           <label class="tog" style="padding:0"><div><b>Prompts may ask clarifying questions</b><span>Prompt Mode ends each prompt by letting the assistant ask up to 3 questions when something essential is missing. Turn this off to have it proceed on stated assumptions instead. Saying "no questions" while you dictate does the same for that one prompt.</span></div><input type="checkbox" id="promptQuestions"><i></i></label>
         </div>
         <div class="card">
+          <label class="tog" style="padding:0 0 14px"><div><b>Link earlier prompts</b><span>When you come back to a problem, Murmur finds up to 3 earlier prompts about it in your History and tells the prompt writer what you already asked and found. Prompts are only linked if the AI you use now wrote them, so your words don't go to another company. Say "start fresh" to leave them out once.</span></div><input type="checkbox" id="linkContext"><i></i></label>
+          <label class="tog" style="padding:0"><div><b>Research first</b><span>Looks the problem up on the web and adds up to 6 findings with their sources under the prompt. Press "Research" on the pill while you talk, or say "research this first". Automatic also does it by itself for errors, versions and comparisons. What you said goes to your AI, which writes the web searches. Email addresses, long numbers and keys are taken out first.</span><span id="researchNote" style="color:var(--warn)"></span></div>
+            <select class="field" id="research" style="width:auto"><option value="button">When I ask</option><option value="auto">Automatic</option><option value="off">Off</option></select></label>
+        </div>
+        <div class="card">
           <label class="tog" style="padding:0"><div><b>Edit selected text by voice</b><span>Select some text, hold your shortcut and say what to change: "make this shorter", "fix the grammar", "translate to Spanish". The AI rewrites the selection in place. Murmur reads the selected text only at that moment, and only to send it to your AI. Needs an AI provider and Accessibility.</span></div><input type="checkbox" id="voiceEdit"><i></i></label>
         </div>
         <div class="card">

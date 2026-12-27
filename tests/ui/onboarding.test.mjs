@@ -19,7 +19,7 @@ async function boot({ settings = {}, history = [], perms, provider, micAnswer = 
     shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '',
     anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {},
     auto_update: true, dictionary: [], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true,
-    end_pause_ms: 3000, prompt_questions: true, onboarded: false, last_version: '', ...settings,
+    end_pause_ms: 3000, prompt_questions: true, link_context: true, research: 'button', onboarded: false, last_version: '', ...settings,
   };
   const backend = {
     get_state: () => ({
@@ -228,4 +228,18 @@ test('the pause select offers 1.5 to 5 s and never goes blank for another saved 
   assert.equal(ui.saved().end_pause_ms, 4000);
   assert.equal(ui.$('#endPause').options.length, 5, 'the extra option goes away');
   assert.doesNotMatch(ui.w.document.body.textContent, /0\.7 s/);
+});
+
+test('linking and research settings save, and research says when the AI cannot search', async () => {
+  const ui = await boot({ settings: { onboarded: true, provider: 'claude' } });
+  assert.equal(ui.$('#linkContext').checked, true);
+  assert.equal(ui.$('#research').value, 'button');
+  assert.equal(ui.$('#research').disabled, false);
+  ui.$('#research').value = 'auto'; ui.$('#research').dispatchEvent(new ui.w.Event('change')); await ui.tick(20);
+  assert.equal(ui.saved().research, 'auto');
+  ui.$('#linkContext').checked = false; ui.$('#linkContext').dispatchEvent(new ui.w.Event('change')); await ui.tick(20);
+  assert.equal(ui.saved().link_context, false);
+  const api = await boot({ settings: { onboarded: true, provider: 'openai' } });
+  assert.equal(api.$('#research').disabled, true);
+  assert.match(api.$('#researchNote').textContent, /Claude or ChatGPT plan/);
 });

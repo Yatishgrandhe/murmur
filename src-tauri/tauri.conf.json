@@ -29,7 +29,7 @@
         "acceptFirstMouse": true,
         "title": "Murmur Overlay",
         "url": "overlay.html",
-        "width": 440,
+        "width": 520,
         "height": 150,
         "decorations": false,
         "transparent": true,

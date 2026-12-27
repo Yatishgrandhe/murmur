@@ -175,6 +175,7 @@ it. With no AI connected, Murmur still works and pastes the raw transcript.
 | **Esc** | Cancel (while listening), or drop the result (while transcribing or polishing) |
 | Say "Hey Murmur" (wake word on) | Starts a hands-free dictation, like the tap. On a Mac you can say it all at once: "Hey Murmur, tell John I'm running late"; on Windows, wait for the pill first. Either way it keeps listening until 3 s of quiet (or your chosen pause), the stop button or the shortcut |
 | Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**). Talking *about* questions ("if I say no questions…") doesn't count |
+| Click **Research** on the pill, or say "research this first" (Prompt Mode) | Searches the web and adds findings with sources under the prompt |
 | Say "new paragraph", "new line", "comma", "question mark"… | Formatting, typed for you |
 
 **Wake word.** Setup offers it on first run (off unless you turn it on), and it's under **Shortcut → Wake word**
@@ -190,6 +191,21 @@ as the request needs, and a reply that stops at the model's output limit is cont
 logged (Claude Code / Codex). Each dictation is classified (coding, writing, research, analysis, planning or general)
 and the prompt is shaped for it: a coding prompt asks for diffs and how to test them, a research prompt for sources and
 citations, and so on.
+
+*Earlier prompts.* When you come back to a problem, Murmur looks through your History on your computer for up to 3
+earlier prompts about it, and gives them to the prompt writer as background, so "it's still slow on Windows" becomes a
+prompt that says what "it" is and what you already asked. Only earlier **prompts** are used (never emails or messages),
+and only ones written by the AI you are using now, so nothing goes to a company that hasn't had it already. The pill
+says when it does this. Say "start fresh" to skip it once, or turn off **AI Rewrite → Link earlier prompts**. Clearing History
+clears what can be linked.
+
+*Research.* Press **Research** on the pill while you talk, or say "research this first": your AI searches the web while
+the prompt is being written, and up to 6 findings go under the prompt, each with a source that was in the search results.
+It usually takes 10 to 20 seconds; **Skip** pastes the prompt without it. Under **AI Rewrite → Research first** you can make it
+automatic (errors, versions, comparisons; never for short requests) or turn it off. It needs a Claude or ChatGPT plan as
+your AI. What you said (and the closest earlier prompt, if one is linked) goes to that AI, which writes the search
+queries. Murmur removes email addresses, numbers of 7 or more digits and long keys first, and the research step can only
+search: it can't open files or run anything. Findings are text from the internet, so check a source before you rely on it.
 
 A floating pill at the bottom of the screen shows live waves while you talk, then *Transcribing → Polishing → ✓*.
 Murmur lives in the menu bar (or the Windows system tray). From there you can open settings, start dictation, or quit.
