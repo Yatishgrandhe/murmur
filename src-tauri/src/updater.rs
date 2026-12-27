@@ -2,8 +2,8 @@
 //!
 //! Fully automatic (when auto-update is on): Murmur checks 20 s after launch and then every hour,
 //! downloads a new version quietly, and installs it by itself as soon as Murmur is idle (no
-//! dictation running or in the last 2 minutes, settings window closed), then reopens in the menu
-//! bar. "Restart to update" and quitting install it sooner. Releases are signed with the same
+//! dictation running or in the last 2 minutes, settings window closed or unused for 10 minutes), then
+//! reopens in the menu bar. "Restart to update" and quitting install it sooner. Releases are signed with the same
 //! certificate, so macOS keeps Murmur's permissions across the update.
 
 use parking_lot::Mutex;

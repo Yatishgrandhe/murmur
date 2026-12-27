@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Captured = Result<(Vec<f32>, u32), String>;
 
@@ -18,13 +18,20 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Starts capturing. `on_level` is called ~30×/s with a 0..1 loudness value.
-    pub fn start(on_level: impl Fn(f32) + Send + 'static) -> Recording {
+    /// Starts capturing. `on_level` is called ~30×/s with a 0..1 loudness value; `on_fail` once if
+    /// the microphone can't be opened (`finish` then returns the reason).
+    pub fn start(on_level: impl Fn(f32) + Send + 'static, on_fail: impl FnOnce() + Send + 'static) -> Recording {
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         let handle = std::thread::Builder::new()
             .name("murmur-mic".into())
-            .spawn(move || capture(s2, on_level))
+            .spawn(move || {
+                let res = capture(s2, on_level);
+                if res.is_err() {
+                    on_fail();
+                }
+                res
+            })
             .expect("spawn mic thread");
         Recording { stop, handle: Some(handle) }
     }
@@ -118,10 +125,16 @@ pub fn stream_mic(stop: Arc<AtomicBool>, mut on_chunk: impl FnMut(&[f32])) -> Re
     // Windows privacy settings that block the mic make it deliver exact zeros forever.
     // ~3 s of them in a row means "blocked", so report it instead of listening to nothing.
     let mut zero_run = 0usize;
+    let mut last_audio = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(33));
         let raw = std::mem::take(&mut *buf.lock());
+        if raw.is_empty() && last_audio.elapsed() > MIC_SILENT {
+            // unplugged, or switched off: the stream never recovers, so let the caller reopen it
+            return Err("The microphone stopped sending audio".into());
+        }
         if !raw.is_empty() {
+            last_audio = Instant::now();
             let chunk = resample_to_16k(&raw, rate);
             if cfg!(windows) {
                 if chunk.iter().all(|&s| s == 0.0) {
@@ -141,10 +154,30 @@ pub fn stream_mic(stop: Arc<AtomicBool>, mut on_chunk: impl FnMut(&[f32])) -> Re
     Ok(())
 }
 
+/// A working microphone sends audio many times a second, silence included. None for this long
+/// means it's gone.
+const MIC_SILENT: Duration = Duration::from_secs(3);
+
+fn no_mic_message() -> String {
+    "No microphone found. Connect one, or AirPods or a headset, and try again.".into()
+}
+
+/// macOS reports a default input even when there is none, and it fails to open with a code nobody
+/// can read. `any_input`: whether the computer has any microphone at all.
+fn open_error(e: impl std::fmt::Display, any_input: bool) -> String {
+    if any_input {
+        format!("Microphone unavailable: {e}")
+    } else {
+        no_mic_message()
+    }
+}
+
 fn open_input(buf: Arc<Mutex<Vec<f32>>>, level: Arc<AtomicU32>) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
-    let dev = host.default_input_device().ok_or("No microphone found")?;
-    let cfg = dev.default_input_config().map_err(|e| format!("Microphone unavailable: {e}"))?;
+    let dev = host.default_input_device().ok_or_else(no_mic_message)?;
+    let cfg = dev
+        .default_input_config()
+        .map_err(|e| open_error(e, host.input_devices().is_ok_and(|mut d| d.next().is_some())))?;
     *LAST_DEVICE.lock() = format!("{} · {} Hz · {} ch · {:?}", dev.name().unwrap_or_default(), cfg.sample_rate().0, cfg.channels(), cfg.sample_format());
     let rate = cfg.sample_rate().0;
     let ch = cfg.channels() as usize;
@@ -182,8 +215,16 @@ fn capture(stop: Arc<AtomicBool>, on_level: impl Fn(f32)) -> Captured {
     let level = Arc::new(AtomicU32::new(0));
     let (stream, rate) = open_input(buf.clone(), level.clone())?;
 
+    let (mut got, mut last_audio) = (0, Instant::now());
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(33));
+        let len = buf.lock().len();
+        if len > got {
+            (got, last_audio) = (len, Instant::now());
+        } else if last_audio.elapsed() > MIC_SILENT {
+            // unplugged mid-take: the meter would stay where it was and the take would never go quiet
+            level.store(0, Ordering::Relaxed);
+        }
         on_level(f32::from_bits(level.load(Ordering::Relaxed)));
     }
     drop(stream);
@@ -929,5 +970,15 @@ mod eos_tests {
         assert_eq!(m.min(), Some(0.3), "a reading older than the window still set the floor");
         m.push(1300.0, 0.1);
         assert_eq!(m.min(), Some(0.1));
+    }
+}
+
+#[cfg(test)]
+mod mic_error_tests {
+    #[test]
+    fn no_microphone_is_said_in_plain_words() {
+        let msg = super::open_error("An unknown error unknown to the coreaudio-rs API occurred", false);
+        assert!(msg.starts_with("No microphone found") && !msg.contains("coreaudio"));
+        assert!(super::open_error("busy", true).contains("busy"), "a real device's error is kept");
     }
 }

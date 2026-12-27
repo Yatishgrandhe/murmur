@@ -140,7 +140,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          shared-key: portable-cpu-thinlto   # restores the cache ci.yml saves on main
+          shared-key: portable-cpu-o2   # restores the cache ci.yml saves on main
           save-if: false   # a cache saved by a tag run can't be read by the next release
       - name: LLVM for bindgen (whisper.cpp)
         if: runner.os == 'Windows'
@@ -157,6 +157,9 @@ jobs:
         shell: pwsh
         run: |
           "GGML_NATIVE=OFF", "GGML_AVX=ON", "GGML_AVX2=ON", "GGML_FMA=ON", "GGML_F16C=ON", "GGML_AVX512=OFF" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # The cmake crate drops -O2 from the Visual Studio release flags, which left whisper.cpp
+          # unoptimised (44 s for a 5 s clip in 0.8.0). Dashes, not slashes: Git Bash rewrites /MD.
+          "CMAKE_C_FLAGS_RELEASE=-MD -O2 -Ob2 -DNDEBUG -utf-8", "CMAKE_CXX_FLAGS_RELEASE=-MD -O2 -Ob2 -DNDEBUG -utf-8 -EHsc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       # Keyed on the script, which names the model and its checksum; the script re-verifies it.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -197,7 +200,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          shared-key: portable-cpu-thinlto   # restores the cache ci.yml saves on main
+          shared-key: portable-cpu-o2   # restores the cache ci.yml saves on main
           save-if: false   # a cache saved by a tag run can't be read by the next release
       - name: LLVM for bindgen (whisper.cpp)
         if: runner.os == 'Windows'
@@ -214,6 +217,9 @@ jobs:
         shell: pwsh
         run: |
           "GGML_NATIVE=OFF", "GGML_AVX=ON", "GGML_AVX2=ON", "GGML_FMA=ON", "GGML_F16C=ON", "GGML_AVX512=OFF" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # The cmake crate drops -O2 from the Visual Studio release flags, which left whisper.cpp
+          # unoptimised (44 s for a 5 s clip in 0.8.0). Dashes, not slashes: Git Bash rewrites /MD.
+          "CMAKE_C_FLAGS_RELEASE=-MD -O2 -Ob2 -DNDEBUG -utf-8", "CMAKE_CXX_FLAGS_RELEASE=-MD -O2 -Ob2 -DNDEBUG -utf-8 -EHsc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       # Keyed on the script, which names the model and its checksum; the script re-verifies it.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:

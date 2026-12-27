@@ -87,6 +87,8 @@ pub struct Core {
     last_app: Mutex<String>,
     /// When Murmur was last used (a dictation started or finished): updates wait for a quiet moment.
     last_active: Mutex<Instant>,
+    /// When the settings window last gained or lost focus: updates wait while it's being used.
+    window_touched: Mutex<Instant>,
     mode: Mutex<Mode>,
     /// Bumped by every dictation and by the stop button: a pipeline whose number is no longer
     /// current was stopped, and must not show anything, paste anything or reset the mode.
@@ -264,6 +266,12 @@ fn target_label(front: &apps::Frontmost, style: &str) -> Option<String> {
     Some(if front.name.is_empty() { kind.to_string() } else { format!("{kind} · {}", front.name) })
 }
 
+/// A window left open behind other apps (setup, often) must not hold back updates for good: after
+/// 10 minutes in the background it counts as closed.
+fn window_lets_update(visible: bool, focused: bool, since_touched: Duration) -> bool {
+    !visible || (!focused && since_touched > Duration::from_secs(600))
+}
+
 /// Voice editing reads the selected text only when it is on and an AI can do the edit.
 fn reads_selection(s: &Settings) -> bool {
     s.voice_edit && s.provider != "off"
@@ -360,7 +368,13 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool, wake: Option<WakeAudi
             audio::Recording::fed(w.clip, w.more, on_level)
         }
         (Some((samples, rate)), None) => audio::Recording::replay(samples, rate, on_level),
-        (None, None) => audio::Recording::start(on_level),
+        (None, None) => {
+            let (a3, c3) = (app.clone(), c.clone());
+            audio::Recording::start(on_level, move || {
+                // on its own thread: ending the take waits for the microphone thread
+                std::thread::spawn(move || end_failed_take(&a3, &c3, run));
+            })
+        }
     };
     emit_phase(app, "listening", None, target_label(&front, &s.style), hands_free);
     if std::env::var_os("MURMUR_SELFTEST").is_none() {
@@ -392,6 +406,21 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool, wake: Option<WakeAudi
             }
         }
         emit_phase(app, "idle", None, Some("Stopped".into()), false);
+    }
+}
+
+/// The microphone couldn't be opened: end the take now, so the pill shows why instead of listening
+/// to nothing until someone presses stop.
+fn end_failed_take(app: &AppHandle, c: &Arc<Core>, run: u64) {
+    for _ in 0..100 {
+        if run_id(c) != run {
+            return;
+        }
+        // `begin` may still be setting this take up
+        if c.session.lock().is_some() {
+            return finish(app, c);
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -691,6 +720,7 @@ fn back_in_front(target: &apps::Frontmost) -> bool {
 /// keeps a mic stream open, cuts it into short utterances and checks each one on-device.
 fn wake_loop(app: AppHandle, c: Arc<Core>) {
     let mut announced = false;
+    let mut last_error = String::new(); // logged once, not on every retry (no microphone, for days)
     loop {
         let s = c.settings.lock().clone();
         // macOS checks clips with the bundled model (or Apple's on-device recognizer); Windows uses
@@ -724,9 +754,15 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
                 let (a, c) = (app2.clone(), c2.clone());
                 std::thread::spawn(move || begin(&a, &c, true, None));
             });
-            if let Err(e) = res {
-                report("error", serde_json::json!(format!("wake word: {e}")));
-                std::thread::sleep(Duration::from_secs(5));
+            match res {
+                Err(e) => {
+                    if e != last_error {
+                        report("error", serde_json::json!(format!("wake word: {e}")));
+                        last_error = e;
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                Ok(()) => last_error.clear(),
             }
             continue;
         }
@@ -743,9 +779,15 @@ fn wake_loop(app: AppHandle, c: Arc<Core>) {
             }
             wake_chunk(&app2, &c2, &mut seg, chunk, &s, local_wake);
         });
-        if let Err(e) = res {
-            report("error", serde_json::json!(format!("wake word: {e}")));
-            std::thread::sleep(Duration::from_secs(3));
+        match res {
+            Err(e) => {
+                if e != last_error {
+                    report("error", serde_json::json!(format!("wake word: {e}")));
+                    last_error = e;
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Ok(()) => last_error.clear(),
         }
     }
 }
@@ -897,7 +939,10 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
         report("exit", serde_json::json!(null));
         return app.exit(0);
     }
-    *c.test_audio.lock() = Some((samples, rate));
+    // MURMUR_SELFTEST_MIC: open the real microphone instead (what happens on a computer without one?)
+    if std::env::var_os("MURMUR_SELFTEST_MIC").is_none() {
+        *c.test_audio.lock() = Some((samples, rate));
+    }
     on_press(&app);
     if std::env::var_os("MURMUR_SELFTEST_TAP").is_some() {
         // quick tap → hands-free; Murmur must stop by itself when the clip goes quiet
@@ -977,24 +1022,36 @@ fn make_panel(w: &tauri::WebviewWindow) {
         Bool::NO
     }
     const NONACTIVATING_PANEL: usize = 1 << 7; // NSWindowStyleMaskNonactivatingPanel
+    const MAX_EXTRA: usize = 64;
     let w2 = w.clone();
     let _ = w.run_on_main_thread(move || {
         let Ok(ptr) = w2.ns_window() else { return };
         let ns = ptr as *mut AnyObject;
         let Some(panel_base) = AnyClass::get(c"NSPanel") else { return };
+        // tao's window class keeps a few bytes of its own after NSWindow's. On macOS 27, where NSPanel
+        // is no bigger than NSWindow, the panel class needs the same room there: those bytes stay
+        // tao's, and the object keeps the size it was allocated with.
+        let cur_size = unsafe { class_getInstanceSize(object_getClass(ns)) };
+        let extra = cur_size.saturating_sub(unsafe { class_getInstanceSize(panel_base) });
+        if extra > MAX_EXTRA {
+            report("panel", serde_json::json!({"converted": false, "extra": extra}));
+            return;
+        }
         let cls = AnyClass::get(c"MurmurOverlayPanel").unwrap_or_else(|| {
             let mut b = ClassBuilder::new(c"MurmurOverlayPanel", panel_base).expect("declare panel class");
             unsafe {
                 b.add_method(sel!(canBecomeKeyWindow), no as extern "C" fn(*mut AnyObject, Sel) -> Bool);
                 b.add_method(sel!(canBecomeMainWindow), no as extern "C" fn(*mut AnyObject, Sel) -> Bool);
             }
+            for i in 0..extra.div_ceil(8) {
+                b.add_ivar::<u64>(&std::ffi::CString::new(format!("_murmurRoom{i}")).expect("no NUL"));
+            }
             b.register()
         });
         unsafe {
-            // Only swap if the current window class keeps no extra per-instance data
+            // Only swap if the panel class covers everything the window object holds
             // (otherwise code reading it after the swap could crash).
-            let current = object_getClass(ns);
-            let (cur_size, panel_size) = (class_getInstanceSize(current), class_getInstanceSize(cls));
+            let panel_size = class_getInstanceSize(cls);
             if cur_size > panel_size {
                 report("panel", serde_json::json!({"converted": false, "current_size": cur_size, "panel_size": panel_size}));
                 return;
@@ -1388,6 +1445,7 @@ pub fn run() {
         settings: Mutex::new(settings),
         last_app: Mutex::new(String::new()),
         last_active: Mutex::new(Instant::now()),
+        window_touched: Mutex::new(Instant::now()),
         mode: Mutex::new(Mode::Idle),
         run: std::sync::atomic::AtomicU64::new(0),
         session: Mutex::new(None),
@@ -1454,6 +1512,9 @@ pub fn run() {
             quit
         ])
         .on_window_event(|w, ev| {
+            if matches!(ev, WindowEvent::Focused(_)) && w.label() == "main" {
+                *core(w.app_handle()).window_touched.lock() = Instant::now();
+            }
             if let WindowEvent::CloseRequested { api, .. } = ev {
                 if w.label() == "main" {
                     api.prevent_close();
@@ -1471,12 +1532,14 @@ pub fn run() {
                 updater::start(
                     app.handle().clone(),
                     move || c.settings.lock().auto_update,
-                    // idle: nothing in progress, no dictation for 2 minutes, settings window closed
+                    // idle: nothing in progress, no dictation for 2 minutes, settings window not in use
                     move || {
                         *c2.mode.lock() == Mode::Idle
                             && c2.session.lock().is_none()
                             && c2.last_active.lock().elapsed() > Duration::from_secs(120)
-                            && !h.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false))
+                            && h.get_webview_window("main").is_none_or(|w| {
+                                window_lets_update(w.is_visible().unwrap_or(false), w.is_focused().unwrap_or(true), c2.window_touched.lock().elapsed())
+                            })
                     },
                 );
             }
@@ -1688,6 +1751,15 @@ mod tests {
         assert!(!release_goes_hands_free(ms(1200), true));
         assert!(!release_goes_hands_free(ms(1200), false), "a held word the meter missed still counts");
         assert!(!release_goes_hands_free(ms(5000), false));
+    }
+
+    #[test]
+    fn a_forgotten_window_does_not_block_updates() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        assert!(window_lets_update(false, false, min(0)), "closed");
+        assert!(!window_lets_update(true, true, min(60)), "in use");
+        assert!(!window_lets_update(true, false, min(5)), "just switched away, perhaps to grant a permission");
+        assert!(window_lets_update(true, false, min(11)), "left open behind other apps");
     }
 
     #[test]
