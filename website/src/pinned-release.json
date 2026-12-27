@@ -1,13 +1,13 @@
 {
-  "tag": "v0.8.1",
+  "tag": "v0.9.0",
   "exe": {
-    "name": "Murmur_0.8.1_x64-setup.exe",
-    "size": 181509421,
-    "tag": "v0.8.1"
+    "name": "Murmur_0.9.0_x64-setup.exe",
+    "size": 181547009,
+    "tag": "v0.9.0"
   },
   "dmg": {
-    "name": "Murmur_0.8.1_aarch64.dmg",
-    "size": 190136932,
-    "tag": "v0.8.1"
+    "name": "Murmur_0.9.0_aarch64.dmg",
+    "size": 190184237,
+    "tag": "v0.9.0"
   }
 }
