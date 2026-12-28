@@ -420,34 +420,31 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn kill_tree_takes_the_grandchild_with_it() {
-        let ps = |script: &str| {
-            let o = Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
-            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        use std::io::{BufRead, BufReader};
+        // cmd.exe starts powershell.exe as its own child and waits for it; powershell prints its own pid
+        let mut shim = Command::new("cmd").args(["/C", "powershell", "-NoProfile", "-Command", "[Console]::Out.WriteLine($PID); [Threading.Thread]::Sleep(120000)"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        // kept alive to the end of the test so the shim's stdout pipe stays open
+        let mut reader = BufReader::new(shim.stdout.take().unwrap());
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let grandchild = first.trim().to_string();
+        assert!(grandchild.parse::<u32>().is_ok(), "the shim printed its child's pid, read: {first:?}");
+        let alive = || {
+            let o = Command::new("tasklist").args(["/FI", &format!("PID eq {grandchild}"), "/NH", "/FO", "CSV"]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).contains(&format!("\"{grandchild}\""))
         };
-        // cmd.exe starts ping.exe as its own child and waits for it
-        let mut shim = Command::new("cmd").args(["/C", "ping -n 120 127.0.0.1 >NUL"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let mut grandchild = String::new();
-        for _ in 0..40 {
-            grandchild = ps(&format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={}' | Select-Object -First 1).ProcessId", shim.id()));
-            if !grandchild.is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        assert!(!grandchild.is_empty(), "cmd.exe started ping.exe");
+        assert!(alive(), "powershell.exe (pid {grandchild}) should be running before kill_tree");
         kill_tree(&mut shim);
         let _ = shim.wait();
-        let mut alive = true;
-        for _ in 0..40 {
-            alive = !ps(&format!("(Get-Process -Id {grandchild} -ErrorAction SilentlyContinue).Id")).is_empty();
-            if !alive {
-                break;
-            }
+        let t = Instant::now();
+        let mut still = alive();
+        while still && t.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(250));
+            still = alive();
         }
-        if alive {
+        if still {
             let _ = Command::new("taskkill").args(["/PID", &grandchild, "/F"]).status();
         }
-        assert!(!alive, "ping.exe (pid {grandchild}) outlived kill_tree");
+        assert!(!still, "powershell.exe (pid {grandchild}) outlived kill_tree");
     }
 }
