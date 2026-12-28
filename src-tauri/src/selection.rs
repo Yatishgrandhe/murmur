@@ -160,4 +160,13 @@ mod tests {
         assert_eq!(usable("x".repeat(MAX_CHARS + 1)), None);
         assert_eq!(usable("make this shorter".into()).as_deref(), Some("make this shorter"));
     }
+
+    /// UI Automation talks to other apps and can stall: it must answer (None is fine) within its budget.
+    #[cfg(windows)]
+    #[test]
+    fn windows_selection_read_answers_quickly_without_a_selection() {
+        let t = std::time::Instant::now();
+        let _ = selected_text();
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "took {:?}", t.elapsed());
+    }
 }
