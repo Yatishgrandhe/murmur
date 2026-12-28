@@ -1003,6 +1003,18 @@ mod tests {
         Frontmost { id: id.into(), host: host.into(), ..Default::default() }
     }
 
+    /// The foreground window lookup opens other processes and asks UI Automation: it must come back
+    /// quickly (its own budget is 200 ms) and never name Murmur itself.
+    #[cfg(windows)]
+    #[test]
+    fn windows_frontmost_answers_quickly() {
+        let t = std::time::Instant::now();
+        let f = frontmost();
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert_ne!(f.pid, std::process::id() as i32);
+        assert!(f.name.is_empty() == f.id.is_empty(), "name and id come together: {:?} {:?}", f.name, f.id);
+    }
+
     #[test]
     fn maps_hosts() {
         assert_eq!(context_of_host("mail.google.com"), Some("email"));

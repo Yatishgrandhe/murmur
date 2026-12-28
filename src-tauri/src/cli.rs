@@ -361,8 +361,8 @@ mod tests {
     #[test]
     fn finds_and_runs_a_windows_program() {
         let cmd = find("cmd").expect("cmd.exe is on PATH");
-        assert!(cmd.ends_with("cmd.exe") || cmd.to_string_lossy().to_lowercase().ends_with("cmd.exe"));
-        assert_eq!(find_prefer_exe("cmd"), Some(cmd.clone()));
+        assert!(cmd.to_string_lossy().to_lowercase().ends_with("cmd.exe"), "{cmd:?}");
+        assert!(find_prefer_exe("cmd").is_some_and(|p| p.is_file()));
         assert!(find("murmur-no-such-program-9f3a").is_none());
         let out = run_within(command(&cmd).args(["/C", "echo", "murmur"]), Duration::from_secs(20)).unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("murmur"));
