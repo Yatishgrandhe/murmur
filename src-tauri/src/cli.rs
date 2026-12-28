@@ -422,7 +422,7 @@ mod tests {
     fn kill_tree_takes_the_grandchild_with_it() {
         use std::io::{BufRead, BufReader};
         // cmd.exe starts powershell.exe as its own child and waits for it; powershell prints its own pid
-        // (full path: cmd.exe can't look programs up when the PATH is longer than it can hold)
+        // (full path: by name, cmd.exe didn't find programs on the CI machine, perhaps because its PATH is very long)
         let powershell = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", std::env::var("SystemRoot").unwrap());
         let mut shim = Command::new("cmd").args(["/C", &powershell, "-NoProfile", "-Command", "[Console]::Out.WriteLine($PID); [Threading.Thread]::Sleep(120000)"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         // kept alive to the end of the test so the shim's stdout pipe stays open
