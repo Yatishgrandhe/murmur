@@ -113,13 +113,28 @@ pub fn kill_tree(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+/// Reads a pipe to its end on its own thread, so a child that prints more than the pipe holds can't
+/// block on write until the deadline (Windows pipes hold 4 KB).
+fn drain(r: Option<impl std::io::Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = r {
+            let _ = r.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
 /// `output()` with a deadline: a hung CLI is killed (with its process tree) instead of blocking.
 fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<std::process::Output> {
     let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let deadline = Instant::now() + limit;
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
         }
         if Instant::now() >= deadline {
             kill_tree(&mut child);
@@ -127,8 +142,10 @@ fn output_within(c: &mut Command, limit: Duration) -> std::io::Result<std::proce
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Timed out checking sign-in"));
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-    child.wait_with_output()
+    };
+    // a grandchild that outlives the CLI can hold the pipes open: take what has arrived
+    let rest = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    Ok(std::process::Output { status, stdout: rest(stdout), stderr: rest(stderr) })
 }
 
 /// Runs a CLI to completion within `limit`; Err unless it exits successfully.
@@ -212,6 +229,26 @@ pub fn status(provider: &str) -> CliStatus {
     st
 }
 
+/// A path as a PowerShell single-quoted string. PowerShell reads the curly single quotes (‘ ’ ‚ ‛) as
+/// a plain ', so a profile folder like "O’Brien" would end the string early; each is doubled.
+fn ps_quote(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('\'');
+    for c in s.chars() {
+        o.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            o.push(c);
+        }
+    }
+    o.push('\'');
+    o
+}
+
+/// A path as a POSIX single-quoted string ("/Users/O'Brien/…" must not end the quote early).
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Command line the user should run to install / sign in, shown in a terminal window.
 pub fn setup_command(provider: &str, action: &str) -> Option<String> {
     let win = cfg!(windows);
@@ -219,9 +256,9 @@ pub fn setup_command(provider: &str, action: &str) -> Option<String> {
     let run = |bin: PathBuf, args: &str| {
         let p = bin.display().to_string();
         if win {
-            format!("& '{}' {args}", p.replace('\'', "''"))
+            format!("& {} {args}", ps_quote(&p))
         } else {
-            format!("'{p}' {args}")
+            format!("{} {args}", sh_quote(&p))
         }
     };
     Some(match (provider, action) {
@@ -266,5 +303,116 @@ pub fn open_terminal(cmd: &str) -> Result<(), String> {
             }
         }
         Err(format!("Run this in a terminal: {cmd}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_paths_for_the_shell() {
+        assert_eq!(ps_quote(r"C:\Users\Jo Doe\claude.exe"), r"'C:\Users\Jo Doe\claude.exe'");
+        assert_eq!(ps_quote("C:\\Users\\O'Brien\\a"), "'C:\\Users\\O''Brien\\a'");
+        // PowerShell ends a string at any of the curly single quotes too
+        assert_eq!(ps_quote("C:\\Users\\O\u{2019}Brien\\a"), "'C:\\Users\\O\u{2019}\u{2019}Brien\\a'");
+        assert_eq!(ps_quote("\u{2018}\u{201A}\u{201B}"), "'\u{2018}\u{2018}\u{201A}\u{201A}\u{201B}\u{201B}'");
+        assert_eq!(sh_quote("/Users/Jo Doe/bin/claude"), "'/Users/Jo Doe/bin/claude'");
+        assert_eq!(sh_quote("/Users/O'Brien/claude"), r"'/Users/O'\''Brien/claude'");
+    }
+
+    /// 200 KB on stdout and 100 KB on stderr: more than any pipe holds, so a child whose output
+    /// isn't read blocks on write and only the deadline ends it.
+    #[test]
+    fn a_chatty_cli_is_not_mistaken_for_a_hung_one() {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "[Console]::Out.Write('x' * 200000); [Console]::Error.Write('y' * 100000)"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "head -c 200000 /dev/zero | tr '\\0' x; head -c 100000 /dev/zero | tr '\\0' y >&2"]);
+            c
+        };
+        let out = output_within(&mut c, Duration::from_secs(20)).expect("finishes in time");
+        assert!(out.status.success());
+        assert_eq!((out.stdout.len(), out.stderr.len()), (200_000, 100_000));
+    }
+
+    #[test]
+    fn a_hung_cli_is_stopped_at_the_deadline() {
+        let mut c = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        let t = Instant::now();
+        let e = output_within(&mut c, Duration::from_millis(600)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The runner has cmd.exe on its PATH and a console-less way to run it.
+    #[cfg(windows)]
+    #[test]
+    fn finds_and_runs_a_windows_program() {
+        let cmd = find("cmd").expect("cmd.exe is on PATH");
+        assert!(cmd.ends_with("cmd.exe") || cmd.to_string_lossy().to_lowercase().ends_with("cmd.exe"));
+        assert_eq!(find_prefer_exe("cmd"), Some(cmd.clone()));
+        assert!(find("murmur-no-such-program-9f3a").is_none());
+        let out = run_within(command(&cmd).args(["/C", "echo", "murmur"]), Duration::from_secs(20)).unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("murmur"));
+        // a failing CLI gives its error text back
+        let e = run_within(command(&cmd).args(["/C", "echo boom 1>&2 & exit 3"]), Duration::from_secs(20)).unwrap_err();
+        assert!(e.to_string().contains("boom"), "{e}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_has_no_empty_or_duplicate_entries_and_keeps_the_system_folder() {
+        let dirs: Vec<PathBuf> = std::env::split_paths(path_var()).collect();
+        assert!(dirs.iter().all(|d| !d.as_os_str().is_empty()));
+        let unique: std::collections::HashSet<_> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len());
+        assert!(dirs.iter().any(|d| d.join("cmd.exe").is_file()), "System32 is on the PATH");
+    }
+
+    /// An npm `.cmd` shim runs node.exe as a grandchild; killing only the shim leaves it running.
+    #[cfg(windows)]
+    #[test]
+    fn kill_tree_takes_the_grandchild_with_it() {
+        let ps = |script: &str| {
+            let o = Command::new("powershell").args(["-NoProfile", "-Command", script]).output().unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        // cmd.exe starts ping.exe as its own child and waits for it
+        let mut shim = Command::new("cmd").args(["/C", "ping -n 120 127.0.0.1 >NUL"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut grandchild = String::new();
+        for _ in 0..40 {
+            grandchild = ps(&format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={}' | Select-Object -First 1).ProcessId", shim.id()));
+            if !grandchild.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(!grandchild.is_empty(), "cmd.exe started ping.exe");
+        kill_tree(&mut shim);
+        let _ = shim.wait();
+        let mut alive = true;
+        for _ in 0..40 {
+            alive = !ps(&format!("(Get-Process -Id {grandchild} -ErrorAction SilentlyContinue).Id")).is_empty();
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if alive {
+            let _ = Command::new("taskkill").args(["/PID", &grandchild, "/F"]).status();
+        }
+        assert!(!alive, "ping.exe (pid {grandchild}) outlived kill_tree");
     }
 }
