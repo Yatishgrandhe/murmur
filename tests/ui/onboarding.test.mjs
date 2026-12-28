@@ -243,3 +243,33 @@ test('linking and research settings save, and research says when the AI cannot s
   assert.equal(api.$('#research').disabled, true);
   assert.match(api.$('#researchNote').textContent, /Claude or ChatGPT plan/);
 });
+
+test('a hidden settings window does not refetch or re-render history until it is shown again', async () => {
+  const item = (text, ts) => ({ ts, raw: text, text, provider: 'claude', seconds: 1, ms: 300 });
+  const history = [item('first take', Date.now() - 60000)];
+  const ui = await boot({ settings: { onboarded: true }, history });
+  const { w, $, calls, emit, tick } = ui;
+  const getStates = () => calls.filter(([cmd]) => cmd === 'get_state').length;
+  // the page is hidden: the document reports it so, as a hidden window does
+  let hidden = true;
+  Object.defineProperty(w.document, 'hidden', { configurable: true, get: () => hidden });
+  Object.defineProperty(w.document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+
+  const before = getStates();
+  history.push(item('dictated while hidden', Date.now()));
+  emit('history-changed'); await tick(20);
+  assert.equal(getStates(), before, 'a hidden page fetched the state');
+  assert.ok(!$('#history').textContent.includes('dictated while hidden'), 'a hidden page re-rendered history');
+
+  // shown again: the stale list is refreshed once
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange')); await tick(20);
+  assert.equal(getStates(), before + 1, 'showing the page should fetch the state once');
+  assert.ok($('#history').textContent.includes('dictated while hidden'), 'the new item is not shown after the page is shown');
+
+  // visible: a change refreshes at once
+  history.push(item('dictated while visible', Date.now()));
+  emit('history-changed'); await tick(20);
+  assert.equal(getStates(), before + 2);
+  assert.ok($('#history').textContent.includes('dictated while visible'));
+});

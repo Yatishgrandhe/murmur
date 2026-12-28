@@ -541,7 +541,16 @@ listen('phase', p => {
   if (p.phase === 'done' && obOnTryStep()) { obDone = true; renderOb(); }
   if (p.phase === 'done' || p.phase === 'error' || p.phase === 'idle') setTimeout(() => renderStatus(), 1200);
 });
-listen('history-changed', async () => { const s = await invoke('get_state'); st.history = s.history; renderHome(); renderHistory(); });
+// The settings window stays loaded while hidden. While hidden, a history change only marks the list
+// stale; it is refreshed (and rendered) when the page is shown again.
+let historyStale = false;
+async function refreshHistory() {
+  historyStale = false;
+  const s = await invoke('get_state'); st.history = s.history; renderHome(); renderHistory();
+}
+listen('history-changed', () => { if (document.hidden) historyStale = true; else refreshHistory(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && historyStale && st) refreshHistory(); });
+window.addEventListener('focus', () => { if (historyStale && st) refreshHistory(); });
 listen('navigate', s => s === 'setup' ? openSetup() : go(s));
 listen('settings-changed', async () => { const s = await invoke('get_state'); st.settings = s.settings; renderStyle(); });
 window.addEventListener('focus', () => { if (st) refreshProviders(); });
@@ -553,6 +562,8 @@ function waves(canvas, energyFn, cyFrac = .42) {
   let e = .2;
   function draw(now) {
     const d = devicePixelRatio || 1, r = canvas.getBoundingClientRect();
+    // not displayed (e.g. the window is hidden): skip the frame, no drawing or resizing
+    if (!r.width) { requestAnimationFrame(draw); return; }
     if (canvas.width !== Math.round(r.width * d)) { canvas.width = Math.round(r.width * d); canvas.height = Math.round(r.height * d); }
     const W = canvas.width, H = canvas.height, t = now / 1000;
     e += (energyFn() - e) * .05;

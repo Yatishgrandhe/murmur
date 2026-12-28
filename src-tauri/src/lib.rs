@@ -8,6 +8,7 @@ pub mod apps;
 pub mod audio;
 pub mod chatgpt_stt;
 pub mod cli;
+pub mod keep;
 pub mod local_stt;
 pub mod llm;
 pub mod memory;
@@ -136,9 +137,12 @@ struct Phase {
 
 /// Bumped on every phase change; a scheduled dismiss only fires if nothing newer was shown.
 static PHASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The phase shown last (the self-test script waits for one).
+static PHASE_NOW: Mutex<&str> = Mutex::new("idle");
 
 fn emit_phase(app: &AppHandle, phase: &'static str, text: Option<String>, detail: Option<String>, hands_free: bool) {
     let seq = PHASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    *PHASE_NOW.lock() = phase;
     // Final states get a dismiss from Rust: the overlay's own JS timers can be throttled by
     // macOS while its web view is in the background, which left the pill stuck on screen.
     let linger_ms = match (phase, detail.as_deref()) {
@@ -299,8 +303,25 @@ fn reads_selection(s: &Settings) -> bool {
     s.voice_edit && s.provider != "off"
 }
 
-/// `wake`: started by the wake word on macOS; the take continues the audio it was heard in.
+/// Runs `f`, turning a panic into an Err so a thread that must tidy up afterwards still does.
+fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, ()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| ())
+}
+
+/// A panic while a take starts must not leave the mode on Holding: no shortcut press would work again.
 fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool, wake: Option<WakeAudio>) {
+    if guarded(|| begin_take(app, c, hands_free, wake)).is_err() {
+        report("error", serde_json::json!("panic while starting a take"));
+        c.run.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *c.mode.lock() = Mode::Idle;
+        drop(c.session.lock().take());
+        let _ = app.global_shortcut().unregister("Escape");
+        emit_phase(app, "error", None, Some("Something went wrong starting to listen. Try again.".into()), false);
+    }
+}
+
+/// `wake`: started by the wake word on macOS; the take continues the audio it was heard in.
+fn begin_take(app: &AppHandle, c: &Arc<Core>, hands_free: bool, wake: Option<WakeAudio>) {
     *c.last_active.lock() = Instant::now();
     let run = c.run.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     c.keep_quiet_take.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -398,6 +419,15 @@ fn begin(app: &AppHandle, c: &Arc<Core>, hands_free: bool, wake: Option<WakeAudi
             })
         }
     };
+    if fault("mic_drop") {
+        // self-test: the microphone goes away 2.5 s into the take
+        let (lost, a3, c3) = (rec.lost_flag(), app.clone(), c.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2_500));
+            lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            end_failed_take(&a3, &c3, run);
+        });
+    }
     c.research_offered.store(s.style == "prompt" && s.research != "off" && research::available(&s.provider), std::sync::atomic::Ordering::SeqCst);
     c.research_skipped.store(false, std::sync::atomic::Ordering::SeqCst);
     *c.research.lock() = std::env::var_os("MURMUR_SELFTEST_RESEARCH").map(|_| true);
@@ -467,7 +497,12 @@ fn finish(app: &AppHandle, c: &Arc<Core>) {
     let (app, c) = (app.clone(), c.clone());
     let run = run_id(&c);
     std::thread::spawn(move || {
-        pipeline(&app, &c, sess, run);
+        if guarded(|| pipeline(&app, &c, sess, run)).is_err() && run_id(&c) == run {
+            // the take's audio is kept (see keep::Guard): say so, and try it again shortly
+            report("error", serde_json::json!("panic in the pipeline"));
+            emit_phase(&app, "error", None, Some("Something went wrong. Your recording is kept and will go to History shortly.".into()), false);
+            recover_later(&app, &c);
+        }
         let mut m = c.mode.lock();
         if run_id(&c) == run {
             *m = Mode::Idle;
@@ -524,10 +559,12 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
         emit_phase(app, "error", None, Some(msg), false);
     };
 
+    let lost = rec.lost_flag();
     let audio = match rec.finish() {
         Ok(a) => a,
         Err(e) => return fail(e, pending),
     };
+    let lost = lost.load(std::sync::atomic::Ordering::SeqCst);
     if run_id(c) != run {
         return; // stopped
     }
@@ -541,8 +578,17 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
         if let Some(Ok(l)) = live {
             l.cancel();
         }
+        if lost {
+            return fail("The microphone stopped sending audio before anything was said. Check that it is connected.".into(), Err(String::new()));
+        }
         emit_phase(app, "idle", None, Some("Didn't catch that".into()), false);
         return;
+    }
+    // From here the words are kept on disk until they are delivered (or the take was stopped on purpose)
+    let _keep = keep::Guard;
+    let kept = keep::stash(&audio);
+    if fault("quit") {
+        std::process::exit(3); // self-test: Murmur dies while transcribing
     }
     emit_phase(app, "transcribing", None, None, false);
     let t_stt = Instant::now();
@@ -550,11 +596,24 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
     if let Some(w) = &wake {
         hints.dictionary.push(w.phrase.clone()); // so the phrase is recognised again, and removed
     }
-    let (heard, engine) = stt::dictate(live, &audio, &hints);
+    let (mut heard, engine) = stt::dictate(live, &audio, &hints);
+    if fault("stt_error") {
+        heard = Err("Injected failure".into());
+    }
     report("stt", serde_json::json!({"ms": t_stt.elapsed().as_millis() as u64, "ok": heard.is_ok(), "engine": engine}));
+    if fault("panic") {
+        panic!("injected");
+    }
+    if fault("stop") {
+        abort(app, c); // self-test: the stop button is pressed while it is being transcribed
+    }
     if run_id(c) != run {
         if let Ok(p) = pending {
             p.cancel();
+        }
+        // stopped on purpose: nothing is typed, but what was said is not lost
+        if let Ok(t) = &heard {
+            keep_stopped(app, c, &s, t.trim(), seconds, t0);
         }
         return; // stopped while transcribing
     }
@@ -563,7 +622,12 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
             Some(w) => without_wake(t, w, &audio, &s),
             None => t,
         }),
-        Err(e) => return fail(e, pending),
+        Err(e) => {
+            // the recording stays (keep::fail) and is transcribed again shortly
+            keep::fail();
+            recover_later(app, c);
+            return fail(if kept { format!("{e} Your recording is kept and will go to History shortly.") } else { e }, pending);
+        }
     };
     if raw.is_empty() {
         if let Ok(p) = pending {
@@ -573,7 +637,15 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
         return;
     }
 
-    deliver(app, c, &s, raw, pending, seconds, t0, selection, &target, run);
+    let note = lost.then(|| MIC_LOST.to_string());
+    deliver(app, c, &s, raw, pending, seconds, t0, selection, &target, run, note);
+}
+
+const MIC_LOST: &str = "The microphone dropped out partway, so only what it heard before that was captured.";
+
+/// Self-test only: MURMUR_SELFTEST_FAULT=<name> makes one thing go wrong (see run_selftest).
+fn fault(name: &str) -> bool {
+    std::env::var_os("MURMUR_SELFTEST").is_some() && std::env::var("MURMUR_SELFTEST_FAULT").is_ok_and(|v| v == name)
 }
 
 /// The transcript of a take the wake word started, without the wake phrase. The whole recording is
@@ -590,7 +662,7 @@ fn without_wake(full: String, w: &WakeTake, audio: &[f32], s: &Settings) -> Stri
 /// Rewrites `raw` (if an AI is set up), types/copies the result, and records it in history.
 /// With a `selection`, `raw` is an instruction for it and the result replaces the selected text.
 #[allow(clippy::too_many_arguments)]
-fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>, target: &apps::Frontmost, run: u64) {
+fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>, target: &apps::Frontmost, run: u64, note: Option<String>) {
     let mut warning = None;
     let mut used = s.provider.clone();
     if let Some(sel) = selection {
@@ -605,7 +677,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
             Ok(t) if !t.trim().is_empty() => {
                 let prov = s.provider.clone();
                 std::thread::spawn(move || setup::mark_verified(&prov, account_for(&prov)));
-                return type_and_record(app, c, s, raw, t, used, None, seconds, t0, target, run, Extras::default());
+                return type_and_record(app, c, s, raw, t, used, None, seconds, t0, target, run, Extras { note, ..Default::default() });
             }
             Ok(_) => warning = Some("The AI returned nothing, so the selection wasn't changed.".to_string()),
             Err(e) => {
@@ -626,7 +698,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         *c.last_active.lock() = Instant::now();
         return;
     }
-    let mut extras = Extras::default();
+    let mut extras = Extras { note, ..Default::default() };
     let text = match pending {
         Ok(p) if p.is_off() => {
             used = "off".into();
@@ -715,15 +787,19 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
 struct Extras {
     linked: usize,
     findings: Vec<String>,
+    /// Something to tell the user about the take itself (the microphone dropped out).
+    note: Option<String>,
 }
 
 /// Types (or copies) the final text into the app the dictation began in and adds it to history.
 #[allow(clippy::too_many_arguments)]
-fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant, target: &apps::Frontmost, run: u64, extras: Extras) {
+fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, text: String, used: String, mut warning: Option<String>, seconds: f32, t0: Instant, target: &apps::Frontmost, run: u64, mut extras: Extras) {
     if run_id(c) != run {
         report("result", serde_json::json!({"stopped": true}));
+        keep_stopped(app, c, s, &raw, seconds, t0);
         return; // the stop button was pressed while this was being written: paste nothing
     }
+    warning = join_notes(warning, extras.note.take());
     let mut copied = false;
     let selftest_no_paste = std::env::var_os("MURMUR_SELFTEST").is_some() && std::env::var_os("MURMUR_SELFTEST_PASTE").is_none();
     if selftest_no_paste {
@@ -733,6 +809,7 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
         (copied, warning) = copy_instead(&text, warning);
     } else if run_id(c) != run {
         report("result", serde_json::json!({"stopped": true}));
+        keep_stopped(app, c, s, &raw, seconds, t0);
         return; // stopped while the app was coming back to the front
     } else if paste::accessibility_ok() && {
         let f = paste::focused_accepts_text();
@@ -742,6 +819,10 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
         // nowhere to type (desktop, a button, nothing focused): don't fire a paste into nothing,
         // just leave the dictation on the clipboard and say so
         (copied, warning) = copy_instead(&text, warning);
+    } else if paste::accessibility_ok() && paste::blocked_by_elevation(target) {
+        // Windows silently drops keys sent to an app running as administrator: leave the text on the clipboard and say so
+        const NOTE: &str = "This app runs as administrator, so Windows blocks typing into it. The text is on your clipboard: Ctrl+V.";
+        (copied, warning) = copy_instead(&text, Some(warning.map_or_else(|| NOTE.to_string(), |w| format!("{NOTE} {w}"))));
     } else if paste::accessibility_ok() {
         if let Err(e) = paste::paste(&text, s.restore_clipboard) {
             warning = Some(match paste::copy(&text) {
@@ -762,17 +843,119 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
         data["text"] = text.clone().into();
     }
     report("result", data);
-    let detail = if copied && warning.is_none() { Some("copied".to_string()) } else { warning };
-    emit_phase(app, "done", Some(text.clone()), detail, false);
-
+    // in History before the pill says "done", so a History that can't be written is said there
+    let item = HistoryItem { ts: now_ms(), raw, text: text.clone(), provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone(), linked: extras.linked, findings: extras.findings };
+    if let Err(e) = add_history(app, c, item) {
+        report("error", serde_json::json!(format!("history: {e}")));
+        keep::fail_unsaved(); // the recording stays on disk until History does
+        recover_later(app, c);
+        warning = join_notes(warning, Some(format!("Couldn't save this to History ({e}).")));
+    }
+    emit_phase(app, "done", Some(text), done_detail(copied, warning), false);
     *c.last_active.lock() = Instant::now();
-    let item = HistoryItem { ts: now_ms(), raw, text, provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone(), linked: extras.linked, findings: extras.findings };
+}
+
+/// Puts an item at the top of History and writes it to disk. Err: why the file couldn't be written
+/// (the item is still in History until Murmur quits).
+fn add_history(app: &AppHandle, c: &Core, item: HistoryItem) -> Result<(), String> {
     let mut h = c.history.lock();
     h.insert(0, item);
     h.truncate(500);
-    settings::save(&history_path(), &*h);
+    let saved = settings::save(&history_path(), &*h);
+    if saved.is_ok() {
+        keep::history_saved();
+    }
     drop(h);
     let _ = app.emit("history-changed", ());
+    saved
+}
+
+/// A take stopped on purpose (stop button, Esc while processing) after its words were heard: nothing is
+/// typed, but the words go to History, marked as stopped, so they are not lost.
+fn keep_stopped(app: &AppHandle, c: &Arc<Core>, s: &Settings, words: &str, seconds: f32, t0: Instant) {
+    // a spoken edit instruction ("make this shorter") is not words anyone would look for
+    if words.is_empty() || s.style == "edit" {
+        return;
+    }
+    let from = c.last_app.lock().clone();
+    let item = HistoryItem { ts: now_ms(), raw: words.into(), text: words.into(), provider: "off".into(), seconds, ms: t0.elapsed().as_millis() as u64, app: if from.is_empty() { "Stopped".into() } else { format!("{from} (stopped)") }, style: s.style.clone(), ..Default::default() };
+    if let Err(e) = add_history(app, c, item) {
+        report("error", serde_json::json!(format!("history: {e}")));
+        keep::fail_unsaved();
+        recover_later(app, c);
+    }
+}
+
+/// Two things to tell the user, as one line.
+fn join_notes(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What the pill says next to a finished dictation: the warning, or that the text is on the clipboard
+/// (both, when the warning came with a copy: the person must still be told where the text is).
+fn done_detail(copied: bool, warning: Option<String>) -> Option<String> {
+    match (copied, warning) {
+        (true, None) => Some("copied".into()),
+        (true, Some(w)) => Some(format!("{w} It's on your clipboard.")),
+        (false, w) => w,
+    }
+}
+
+/// Takes that were kept on disk (see keep.rs) are transcribed into History: after a quit or crash
+/// while one was being processed, or after one failed.
+fn recover_kept(app: &AppHandle, c: &Arc<Core>) {
+    static BUSY: Mutex<()> = Mutex::new(());
+    let Some(_one_at_a_time) = BUSY.try_lock() else { return };
+    if keep::any_unsaved() {
+        let h = c.history.lock();
+        if settings::save(&history_path(), &*h).is_ok() {
+            keep::history_saved();
+        } else {
+            recover_later(app, c); // still full: again in a minute, until it works
+        }
+    }
+    for file in keep::leftovers() {
+        // the speech model works on one thing at a time: a new dictation goes first
+        while *c.mode.lock() != Mode::Idle {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let audio = keep::read(&file).unwrap_or_default();
+        if !audio::has_speech(&audio) {
+            let _ = std::fs::remove_file(&file);
+            continue;
+        }
+        let s = c.settings.lock().clone();
+        let heard = stt::dictate(None, &audio, &s).0.map(|t| llm::apply_voice_commands(&t));
+        report("recover", serde_json::json!({"seconds": audio.len() as f32 / 16_000.0, "ok": heard.as_ref().is_ok_and(|t| !t.is_empty())}));
+        match heard {
+            Ok(words) if !words.is_empty() => {
+                let ts = now_ms();
+                let item = HistoryItem { ts, raw: words.clone(), text: words, provider: "off".into(), seconds: audio.len() as f32 / 16_000.0, app: "Recovered".into(), style: s.style.clone(), ..Default::default() };
+                // the file goes only once History holds the words
+                if add_history(app, c, item).is_ok() {
+                    let _ = std::fs::remove_file(&file);
+                } else {
+                    c.history.lock().retain(|i| i.ts != ts); // the next try would add it again
+                }
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&file); // nothing was said in it
+            }
+            Err(_) => {} // stays for the next start
+        }
+    }
+}
+
+/// Tries the kept takes again a minute from now (a network problem or a busy model may be over).
+fn recover_later(app: &AppHandle, c: &Arc<Core>) {
+    let (app, c) = (app.clone(), c.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(60));
+        recover_kept(&app, &c);
+    });
 }
 
 /// Leaves the text on the clipboard when it can't be typed: (copied, warning).
@@ -978,6 +1161,53 @@ fn ui_report(page: String, data: serde_json::Value) {
     report(&format!("ui:{page}"), data);
 }
 
+/// MURMUR_SELFTEST_STEPS="press;wait:listening;click:#research;release;wait:researching;click:#skip;idle" drives
+/// the take the way a person would, through the real pill: `click` dispatches a real pointerdown in the
+/// overlay's web view, so the JS -> command -> pipeline path runs. Steps: press, release, stop, sleep:ms,
+/// wait:phase, idle (until the take is over), click:selector, probe:selector (reports what the button
+/// looks like, never any text), procs:text (how many processes have it in their command line).
+fn selftest_steps(app: &AppHandle, c: &Arc<Core>, steps: &str) {
+    let ui = |js: String| {
+        if let Some(w) = app.get_webview_window("overlay") {
+            let _ = w.eval(js);
+        }
+    };
+    // finds the button (it may take a moment to be drawn), acts on it, and says what it saw
+    let on_button = |sel: &str, click: bool| {
+        let sel = serde_json::json!(sel);
+        ui(format!(
+            "(()=>{{let n=0;const go=()=>{{const b=document.querySelector({sel});if(!b&&++n<60)return setTimeout(go,50);\
+             {}__TAURI__.core.invoke('ui_report',{{page:'selftest',data:{{sel:{sel},click:{click},found:!!b,marked:b?.dataset.m??null,pressed:b?.getAttribute('aria-pressed')??null,disabled:b?.disabled??null}}}})}};go()}})()",
+            if click { "if(b){b.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,button:0,pointerType:'mouse'}));b.dataset.m='1'}" } else { "" }
+        ));
+    };
+    for step in steps.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
+        report("step", serde_json::json!({"step": step}));
+        let waited = |ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !ok() && t.elapsed() < Duration::from_secs(120) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        match cmd {
+            "press" => on_press(app),
+            "release" => on_release(app),
+            "stop" => stop(app),
+            "sleep" => std::thread::sleep(Duration::from_millis(arg.parse().unwrap_or(0))),
+            "wait" => waited(&|| *PHASE_NOW.lock() == arg),
+            "idle" => waited(&|| *c.mode.lock() == Mode::Idle),
+            "click" => on_button(arg, true),
+            "probe" => on_button(arg, false),
+            "procs" => {
+                let n = std::process::Command::new("pgrep").args(["-f", arg]).output().map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().count());
+                report("procs", serde_json::json!({"match": arg, "count": n}));
+            }
+            _ => report("error", serde_json::json!(format!("unknown self-test step {step}"))),
+        }
+    }
+}
+
 fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
     let (samples, rate) = match audio::read_wav(&wav) {
         Ok(x) => x,
@@ -1017,12 +1247,21 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
         report("exit", serde_json::json!(null));
         return app.exit(0);
     }
+    if let Some(n) = std::env::var("MURMUR_SELFTEST_SOAK").ok().and_then(|v| v.parse::<u32>().ok()) {
+        return soak(&app, &c, samples, rate, n);
+    }
     // MURMUR_SELFTEST_MIC: open the real microphone instead (what happens on a computer without one?)
     if std::env::var_os("MURMUR_SELFTEST_MIC").is_none() {
         *c.test_audio.lock() = Some((samples, rate));
     }
-    on_press(&app);
-    if std::env::var_os("MURMUR_SELFTEST_TAP").is_some() {
+    let steps = std::env::var("MURMUR_SELFTEST_STEPS").ok();
+    match &steps {
+        Some(steps) => selftest_steps(&app, &c, steps),
+        None => on_press(&app),
+    }
+    if steps.is_some() {
+        // the script above ran the take
+    } else if std::env::var_os("MURMUR_SELFTEST_TAP").is_some() {
         // quick tap → hands-free; Murmur must stop by itself when the clip goes quiet
         std::thread::sleep(Duration::from_millis(120));
         on_release(&app);
@@ -1043,6 +1282,43 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
     report("windows:done", window_states(&app));
     std::thread::sleep(Duration::from_millis(2500));
     report("exit", serde_json::json!(null));
+    app.exit(0);
+}
+
+/// MURMUR_SELFTEST_SOAK=N: N dictations of the clip in a row (leaks, leftover helpers, memory growth),
+/// with an external sampler watching this process. 0 = hold still instead: MURMUR_SOAK_LISTEN=secs keeps
+/// one take open that long, otherwise the app just idles for MURMUR_SOAK_IDLE secs (default 300).
+fn soak(app: &AppHandle, c: &Arc<Core>, samples: Vec<f32>, rate: u32, n: u32) {
+    let secs = samples.len() as f32 / rate as f32;
+    let env_secs = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    if n == 0 {
+        if let Some(l) = std::env::var("MURMUR_SOAK_LISTEN").ok().and_then(|v| v.parse::<f32>().ok()) {
+            *c.test_audio.lock() = Some((samples, rate));
+            on_press(app);
+            report("soak", serde_json::json!({"state": "listening"}));
+            std::thread::sleep(Duration::from_secs_f32(l));
+            on_release(app);
+        } else {
+            report("soak", serde_json::json!({"state": "idle"}));
+            std::thread::sleep(Duration::from_secs_f32(env_secs("MURMUR_SOAK_IDLE", 300.0)));
+        }
+        return app.exit(0);
+    }
+    for i in 1..=n {
+        *c.test_audio.lock() = Some((samples.clone(), rate));
+        on_press(app);
+        std::thread::sleep(Duration::from_secs_f32(secs + 0.2));
+        on_release(app);
+        let t = Instant::now();
+        while *c.mode.lock() != Mode::Idle && t.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        report("soak", serde_json::json!({"i": i, "ms": t.elapsed().as_millis() as u64}));
+        // the pill shows the result for a moment, like it does after a real dictation
+        std::thread::sleep(Duration::from_secs_f32(env_secs("MURMUR_SOAK_GAP", 1.0)));
+    }
+    report("soak", serde_json::json!({"state": "done"}));
+    std::thread::sleep(Duration::from_secs_f32(env_secs("MURMUR_SOAK_IDLE", 60.0)));
     app.exit(0);
 }
 
@@ -1180,6 +1456,13 @@ fn raise_overlay(w: &tauri::WebviewWindow) {
     let _ = w.set_always_on_top(true);
 }
 
+/// Top-left (physical pixels) of the pill: centred in the work area, 64 logical pixels above its bottom edge.
+/// `logical` is the pill's size in logical pixels, `scale` the monitor's.
+fn overlay_origin(work_pos: (i32, i32), work_size: (u32, u32), logical: (f64, f64), scale: f64) -> (i32, i32) {
+    let (w, h) = ((logical.0 * scale).round() as i32, (logical.1 * scale).round() as i32);
+    (work_pos.0 + (work_size.0 as i32 - w) / 2, work_pos.1 + work_size.1 as i32 - h - (64.0 * scale) as i32)
+}
+
 fn position_overlay(app: &AppHandle) {
     let Some(w) = app.get_webview_window("overlay") else { return };
     let cursor = app.cursor_position().ok();
@@ -1196,9 +1479,10 @@ fn position_overlay(app: &AppHandle) {
     let (Some(m), Ok(size)) = (mon, w.outer_size()) else { return };
     // work area = the monitor minus the taskbar (Windows) or Dock and menu bar (macOS), so the pill sits above it
     let wa = m.work_area();
-    let (pos, sz, scale) = (&wa.position, &wa.size, m.scale_factor());
-    let x = pos.x + (sz.width as i32 - size.width as i32) / 2;
-    let y = pos.y + sz.height as i32 - size.height as i32 - (64.0 * scale) as i32;
+    // Its logical size, scaled for the monitor it is going to: on Windows the window is resized to that monitor's scale
+    // once it arrives, so the size it has now (the old monitor's) would centre it wrongly.
+    let own = w.scale_factor().unwrap_or(1.0).max(0.1);
+    let (x, y) = overlay_origin((wa.position.x, wa.position.y), (wa.size.width, wa.size.height), (size.width as f64 / own, size.height as f64 / own), m.scale_factor());
     let _ = w.set_position(PhysicalPosition::new(x, y));
     raise_overlay(&w);
 }
@@ -1271,7 +1555,13 @@ fn save_settings(app: AppHandle, c: CoreRef, new: Settings) -> Result<Settings, 
     if new.shortcut != old.shortcut {
         register_shortcut(&app, &c, &new.shortcut)?;
     }
-    settings::save(&settings_path(), &new);
+    if let Err(e) = settings::save(&settings_path(), &new) {
+        // the page reverts to what was there: so does the shortcut
+        if new.shortcut != old.shortcut {
+            let _ = register_shortcut(&app, &c, &old.shortcut);
+        }
+        return Err(format!("Couldn't save your settings: {e}"));
+    }
     stt::configure(&new);
     if let Some(item) = PROMPT_ITEM.get() {
         let _ = item.set_checked(new.style == "prompt");
@@ -1462,14 +1752,22 @@ async fn test_rewrite(c: CoreRef<'_>, text: String, settings: Option<Settings>) 
 fn clear_history(c: CoreRef) {
     let mut h = c.history.lock();
     h.clear();
-    settings::save(&history_path(), &*h);
+    if let Err(e) = settings::save(&history_path(), &*h) {
+        report("error", serde_json::json!(format!("history: {e}")));
+        let _ = std::fs::remove_file(history_path()); // cleared means gone, also on a full disk
+    }
+    // the other places words can be: kept recordings, and a History file that couldn't be read
+    keep::forget();
+    let _ = std::fs::remove_file(settings::unreadable_copy(&history_path()));
 }
 
 #[tauri::command]
 fn delete_history_item(c: CoreRef, ts: u64) {
     let mut h = c.history.lock();
     h.retain(|i| i.ts != ts);
-    settings::save(&history_path(), &*h);
+    if let Err(e) = settings::save(&history_path(), &*h) {
+        report("error", serde_json::json!(format!("history: {e}")));
+    }
 }
 
 #[tauri::command]
@@ -1519,6 +1817,9 @@ pub fn run() {
         std::thread::spawn(chatgpt_stt::keep_fresh);
     }
     let history: Vec<HistoryItem> = settings::load(&history_path());
+    if settings::unreadable_copy(&history_path()).exists() || settings::unreadable_copy(&settings_path()).exists() {
+        report("error", serde_json::json!("a settings or history file couldn't be read: it was kept as .unreadable"));
+    }
     let state = Arc::new(Core {
         settings: Mutex::new(settings),
         last_app: Mutex::new(String::new()),
@@ -1629,6 +1930,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
+            keep::adopt(); // before any take can start
 
             if let Some(main) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]
@@ -1704,7 +2006,9 @@ pub fn run() {
                         let mut s = c.settings.lock();
                         s.style = if s.style == "prompt" { "clean".into() } else { "prompt".into() };
                         let _ = prompt_item.set_checked(s.style == "prompt");
-                        settings::save(&settings_path(), &*s);
+                        if let Err(e) = settings::save(&settings_path(), &*s) {
+                            report("error", serde_json::json!(format!("settings: {e}")));
+                        }
                         drop(s);
                         let _ = app.emit("settings-changed", ());
                     }
@@ -1753,6 +2057,14 @@ pub fn run() {
                 let (h, c) = (handle.clone(), state.clone());
                 std::thread::Builder::new().name("murmur-wake".into()).spawn(move || wake_loop(h, c))?;
             }
+            {
+                // a take that was being processed when Murmur last quit goes to History now
+                let (h, c) = (handle.clone(), state.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(3));
+                    recover_kept(&h, &c);
+                });
+            }
             if let Ok(wav) = std::env::var("MURMUR_SELFTEST") {
                 let (h, c) = (handle.clone(), state.clone());
                 std::thread::spawn(move || run_selftest(h, c, wav));
@@ -1765,7 +2077,7 @@ pub fn run() {
                 let changed = s.last_version != version;
                 if changed {
                     s.last_version = version.clone();
-                    settings::save(&settings_path(), &*s);
+                    let _ = settings::save(&settings_path(), &*s);
                 }
                 changed && s.onboarded
             };
@@ -1810,6 +2122,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_pill_is_centred_for_the_monitor_it_goes_to() {
+        // 520 x 150 logical, 1920 x 1040 work area at 100%: centred, 64 px above the bottom
+        assert_eq!(overlay_origin((0, 0), (1920, 1040), (520.0, 150.0), 1.0), (700, 826));
+        // the same pill on a second monitor to the right at 200% (its work area 3840 x 2080 from x = 1920):
+        // 1040 x 300 physical there, not the 520 x 150 it had on the first monitor
+        assert_eq!(overlay_origin((1920, 0), (3840, 2080), (520.0, 150.0), 2.0), (1920 + 1400, 2080 - 300 - 128));
+        // a monitor left of the first one has negative coordinates
+        assert_eq!(overlay_origin((-1280, 0), (1280, 984), (520.0, 150.0), 1.0), (-1280 + 380, 770));
+        // 125% and 150% round to whole pixels
+        assert_eq!(overlay_origin((0, 0), (1536, 816), (520.0, 150.0), 1.25), ((1536 - 650) / 2, 816 - 188 - 80));
+    }
+
+    /// The overlay is 520 px wide and its position maths assumes the same window on every platform.
+    #[test]
+    fn windows_config_keeps_the_overlay_of_the_base_config() {
+        let load = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+        let (base, win) = (load(include_str!("../tauri.conf.json")), load(include_str!("../tauri.windows.conf.json")));
+        let overlay = |v: &serde_json::Value| v["app"]["windows"].as_array().unwrap().iter().find(|w| w["label"] == "overlay").cloned().expect("overlay window");
+        let (b, w) = (overlay(&base), overlay(&win));
+        for key in ["url", "width", "height", "decorations", "transparent", "alwaysOnTop", "skipTaskbar", "resizable", "focusable", "visible"] {
+            assert_eq!(b[key], w[key], "overlay {key} differs between tauri.conf.json and tauri.windows.conf.json");
+        }
+        assert_eq!(w["width"], 520);
+    }
+
+    #[test]
     fn wake_check_engine_follows_language() {
         // macOS, model loaded: English (or the system language) uses the bundled model
         assert!(wake_uses_local("en", true, true));
@@ -1843,6 +2181,24 @@ mod tests {
         assert!(!window_lets_update(true, true, min(60)), "in use");
         assert!(!window_lets_update(true, false, min(5)), "just switched away, perhaps to grant a permission");
         assert!(window_lets_update(true, false, min(11)), "left open behind other apps");
+    }
+
+    #[test]
+    fn the_pill_says_where_the_text_is() {
+        assert_eq!(done_detail(false, None), None);
+        assert_eq!(done_detail(true, None).as_deref(), Some("copied"));
+        assert_eq!(done_detail(false, Some("No AI".into())).as_deref(), Some("No AI"));
+        // a warning must not hide that the text was only copied
+        assert_eq!(done_detail(true, Some("No AI.".into())).as_deref(), Some("No AI. It's on your clipboard."));
+        assert_eq!(join_notes(Some("a".into()), Some("b".into())).as_deref(), Some("a b"));
+        assert_eq!(join_notes(None, Some("b".into())).as_deref(), Some("b"));
+        assert_eq!(join_notes(None, None), None);
+    }
+
+    #[test]
+    fn a_panic_is_caught_so_the_mode_can_be_reset() {
+        assert!(guarded(|| 7).is_ok());
+        assert!(guarded(|| -> u8 { panic!("boom") }).is_err());
     }
 
     #[test]

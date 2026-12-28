@@ -231,3 +231,30 @@ fn mic_state() -> State {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn request_mic() {}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+
+    #[test]
+    fn registry_reads_give_none_for_what_is_not_there() {
+        assert_eq!(win_reg::read_string(r"Software\Murmur-test-no-such-key", "Value"), None);
+        assert_eq!(win_reg::read_dword(r"Software\Murmur-test-no-such-key", "HasAccepted"), None);
+        assert_eq!(win_reg::read_string("", "NoSuchValue"), None);
+    }
+
+    #[test]
+    fn registry_reads_what_is_there() {
+        // every user profile has a locale name ("en-US") under Control Panel\International
+        let name = win_reg::read_string(r"Control Panel\International", "LocaleName").expect("LocaleName");
+        assert!(name.len() >= 2 && !name.contains('\0'), "{name:?}");
+        // a number is not a string and a string is not a number
+        assert_eq!(win_reg::read_dword(r"Control Panel\International", "LocaleName"), None);
+        assert_eq!(win_reg::read_string(r"Control Panel\Desktop", "ForegroundLockTimeout"), None);
+    }
+
+    #[test]
+    fn microphone_state_is_one_the_setup_page_knows() {
+        assert!(["granted", "denied", "unknown"].contains(&mic_state()));
+    }
+}

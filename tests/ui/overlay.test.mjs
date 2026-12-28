@@ -146,6 +146,36 @@ test('the waves keep drawing in every listening state, with and without an app l
   assert.deepEqual(bad, []);
 });
 
+test('the animation loop stops once the pill is hidden and restarts the moment it is needed', () => {
+  const ui = boot();
+  let frames = [], drawn = 0;
+  ui.w.HTMLCanvasElement.prototype.getContext = () => new Proxy({}, { get: (_, k) => (...a) => { if (k === 'createLinearGradient') drawn++; return { addColorStop() {} }; } });
+  ui.w.requestAnimationFrame = fn => frames.push(fn);
+  ui.w.eval(`(() => { ${readFileSync(new URL('overlay.js', UI), 'utf8')} })()`);
+  let at = 1000;
+  const run = n => { for (let i = 0; i < n && frames.length; i++) { const f = frames; frames = []; at += 16; f.forEach(fn => fn(at)); } };
+  // nothing on screen: a few frames to settle, then no more callbacks are asked for
+  run(120);
+  assert.equal(frames.length, 0, 'a hidden pill must not keep the page redrawing');
+  // levels arriving for a hidden pill don't wake it either
+  ui.emit('level', 0.8); ui.emit('quiet', 0.5);
+  assert.equal(frames.length, 0);
+  // a take starts: the very next frame draws the waves
+  ui.phase('listening', { hands_free: true });
+  assert.ok(frames.length > 0, 'listening must restart the loop at once');
+  drawn = 0; run(30);
+  assert.ok(drawn > 0, 'waves drawn right after the restart');
+  // ...through every phase, until the result has faded out
+  ui.phase('transcribing'); run(30); assert.ok(frames.length > 0, 'still animating while transcribing');
+  ui.phase('rewriting', { detail: 'Claude' }); run(30); assert.ok(frames.length > 0);
+  ui.phase('done', { text: 'hi' }); run(300);
+  assert.equal(frames.length, 0, 'stops after the pill has settled');
+  // and again for the next take
+  ui.phase('listening'); assert.ok(frames.length > 0);
+  drawn = 0; run(10); assert.ok(drawn > 0);
+  ui.phase('error', { detail: 'x' }); run(300); assert.equal(frames.length, 0);
+});
+
 test('the Research button shows only when offered, toggles, and keeps its state', () => {
   const ui = boot();
   ui.phase('listening', { research: null });

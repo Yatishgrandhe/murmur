@@ -9,7 +9,10 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
+# $ErrorActionPreference doesn't stop on a failing program, only on a failing cmdlet: without these
+# checks a failed build would go on to install an older installer left in src-tauri\target.
 npm ci
+if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
 # The speech model isn't in the repo. Git's own bash runs the script (plain "bash" may be WSL's).
 $gitBash = Join-Path $env:ProgramFiles "Git\bin\bash.exe"
 if (-not (Test-Path $gitBash)) { throw "Install Git for Windows (winget install Git.Git): its bash downloads the speech model." }
@@ -23,13 +26,15 @@ Set-Content -Path $override -Encoding ascii -Value '{"bundle":{"createUpdaterArt
 $env:CMAKE_C_FLAGS_RELEASE = "-MD -O2 -Ob2 -DNDEBUG -utf-8"
 $env:CMAKE_CXX_FLAGS_RELEASE = "-MD -O2 -Ob2 -DNDEBUG -utf-8 -EHsc"
 npx tauri build --bundles nsis --config $override
+if ($LASTEXITCODE -ne 0) { throw "The build failed, so nothing was installed." }
 
 $installer = Get-ChildItem "src-tauri\target\release\bundle\nsis\*-setup.exe" |
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $installer) { throw "Installer not found under src-tauri\target\release\bundle\nsis" }
 
 Get-Process murmur -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Process $installer.FullName -ArgumentList "/S" -Wait   # silent, per-user install
+$setup = Start-Process $installer.FullName -ArgumentList "/S" -Wait -PassThru   # silent, per-user install
+if ($setup.ExitCode -ne 0) { throw "The installer exited with code $($setup.ExitCode)." }
 
 $exe = Join-Path $env:LOCALAPPDATA "Murmur\murmur.exe"
 if (-not (Test-Path $exe)) { $exe = Join-Path $env:LOCALAPPDATA "Programs\Murmur\murmur.exe" }

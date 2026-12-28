@@ -97,6 +97,7 @@ const sparkSVG = `<svg class="spark" viewBox="0 0 24 24"><defs><linearGradient i
 
 function render(p) {
   gen++;
+  wake();
   row.classList.remove('shake');
   if (p.phase !== 'listening') setQuiet(0);
   if (mode === 'listen' && (p.phase === 'transcribing' || p.phase === 'rewriting' || p.phase === 'researching')) blockStop(500);
@@ -191,7 +192,15 @@ const ribbons = [
   { c: 'var(--c3)', rgb: [255,90,190],  f: 1.15, s: 1.3, a: .7, p: 3.1 },
   { c: 'w',         rgb: [255,255,255], f: 2.8, s: -2.9, a: .35, p: 4.4 },
 ];
-let t0 = performance.now();
+let t0 = performance.now(), looping = false;
+// The page only redraws while something is showing. A transparent window that is always "on screen"
+// would otherwise run this loop (layout + canvas + style writes) 60 times a second, all day.
+// Every change of what the pill shows goes through render(), which calls wake().
+function wake() {
+  if (looping) return;
+  looping = true; t0 = performance.now();
+  requestAnimationFrame(frame);
+}
 function frame(now) {
   const dt = Math.min(.05, (now - t0) / 1000); t0 = now;
   // critically-damped-ish spring toward the mic level
@@ -258,9 +267,10 @@ function frame(now) {
     }
     ctx.shadowBlur = 0; ctx.globalCompositeOperation = 'source-over';
   }
-  requestAnimationFrame(frame);
+  // idle, faded out and the spring at rest: nothing left to draw (the canvas was just cleared)
+  if (mode !== 'idle' || energy > .01 || level > .001 || Math.abs(vel) > .001) requestAnimationFrame(frame);
+  else { looping = false; aura.style.setProperty('--lvl', '0'); }
 }
-requestAnimationFrame(frame);
 
 // ── wiring ──
 const T = window.__TAURI__;

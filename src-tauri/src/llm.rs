@@ -649,21 +649,39 @@ pub(crate) fn tmp_file(tag: &str) -> PathBuf {
 
 /// Streams stdout line by line so a finished answer can be used before the CLI exits.
 /// Lossy: one line that isn't valid UTF-8 must not end the stream (and with it the answer).
+/// Bounded, because a CLI that never stops printing (a bug, or something hostile) must not fill the
+/// memory: a line is cut at 1 MB, the reader waits while 4,096 lines are unread, and after 32 MB
+/// in all the stream ends, as if the CLI had exited.
 pub(crate) fn line_reader(r: impl Read + Send + 'static) -> Receiver<String> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    const LINE: u64 = 1 << 20;
+    const ALL: u64 = 32 << 20;
+    let (tx, rx) = std::sync::mpsc::sync_channel(4_096);
     std::thread::spawn(move || {
         let mut r = BufReader::new(r);
         let mut buf = Vec::new();
+        let mut all = 0;
         loop {
             buf.clear();
-            match r.read_until(b'\n', &mut buf) {
+            let n = match (&mut r).take(LINE).read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
-                    if tx.send(line).is_err() {
-                        break;
+                Ok(n) => n as u64,
+            };
+            all += n;
+            // a longer line: keep its start, throw the rest away
+            let mut rest = n == LINE && buf.last() != Some(&b'\n');
+            while rest && all < ALL {
+                let mut junk = Vec::new();
+                match (&mut r).take(64 << 10).read_until(b'\n', &mut junk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => {
+                        all += k as u64;
+                        rest = junk.last() != Some(&b'\n');
                     }
                 }
+            }
+            let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+            if tx.send(line).is_err() || all >= ALL {
+                break;
             }
         }
     });
@@ -1113,6 +1131,36 @@ fn api_call(provider: &str, model: &str, system: &str, user: &str, timeout: Dura
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::RecvTimeoutError::Disconnected;
+
+    struct Endless(&'static [u8]);
+    impl Read for Endless {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = out.len().min(self.0.len());
+            out[..n].copy_from_slice(&self.0[..n]);
+            Ok(n)
+        }
+    }
+
+    /// A CLI that prints forever fills the app's memory unless the reader is bounded: an endless
+    /// line is cut, endless lines end the stream, and what came before still arrives.
+    #[test]
+    fn a_chatty_cli_cannot_fill_the_memory() {
+        let rx = line_reader(Endless(&[b'a'; 4096]));
+        let first = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(first.len(), 1 << 20);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Err(Disconnected), "one endless line ends the stream after 32 MB");
+        let rx = line_reader(Endless(b"{\"type\":\"system\"}\n"));
+        let t = Instant::now();
+        let mut seen = 0u64;
+        while let Ok(l) = rx.recv_timeout(Duration::from_secs(20)) {
+            seen += l.len() as u64 + 1;
+        }
+        assert!(seen <= 33 << 20 && t.elapsed() < Duration::from_secs(20), "{seen} bytes");
+        let rx = line_reader(std::io::Cursor::new(b"one\r\ntwo\n\xffthree\n".to_vec()));
+        assert_eq!(rx.iter().collect::<Vec<_>>(), ["one", "two", "\u{fffd}three"]);
+    }
+
     use super::*;
 
     #[test]
