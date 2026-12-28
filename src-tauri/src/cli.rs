@@ -422,13 +422,19 @@ mod tests {
     fn kill_tree_takes_the_grandchild_with_it() {
         use std::io::{BufRead, BufReader};
         // cmd.exe starts powershell.exe as its own child and waits for it; powershell prints its own pid
-        let mut shim = Command::new("cmd").args(["/C", "powershell", "-NoProfile", "-Command", "[Console]::Out.WriteLine($PID); [Threading.Thread]::Sleep(120000)"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        // (full path: cmd.exe can't look programs up when the PATH is longer than it can hold)
+        let powershell = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", std::env::var("SystemRoot").unwrap());
+        let mut shim = Command::new("cmd").args(["/C", &powershell, "-NoProfile", "-Command", "[Console]::Out.WriteLine($PID); [Threading.Thread]::Sleep(120000)"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         // kept alive to the end of the test so the shim's stdout pipe stays open
         let mut reader = BufReader::new(shim.stdout.take().unwrap());
         let mut first = String::new();
         reader.read_line(&mut first).unwrap();
         let grandchild = first.trim().to_string();
-        assert!(grandchild.parse::<u32>().is_ok(), "the shim printed its child's pid, read: {first:?}");
+        if grandchild.parse::<u32>().is_err() {
+            kill_tree(&mut shim);
+            let out = shim.wait_with_output().unwrap();
+            panic!("the shim didn't print its child's pid: {first:?}, {}, PATH is {} long, stderr: {}", out.status, std::env::var("PATH").map_or(0, |p| p.len()), String::from_utf8_lossy(&out.stderr));
+        }
         let alive = || {
             let o = Command::new("tasklist").args(["/FI", &format!("PID eq {grandchild}"), "/NH", "/FO", "CSV"]).output().unwrap();
             String::from_utf8_lossy(&o.stdout).contains(&format!("\"{grandchild}\""))
