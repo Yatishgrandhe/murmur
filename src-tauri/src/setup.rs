@@ -42,7 +42,7 @@ fn now_ms() -> u64 {
 fn update(f: impl FnOnce(&mut State)) {
     let mut s = state().lock();
     f(&mut s);
-    crate::settings::save(&path(), &*s);
+    let _ = crate::settings::save(&path(), &*s);
 }
 
 pub fn mark_verified(provider: &str, account: Option<String>) {
