@@ -847,7 +847,7 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
     let item = HistoryItem { ts: now_ms(), raw, text: text.clone(), provider: used, seconds, ms: t0.elapsed().as_millis() as u64, app: c.last_app.lock().clone(), style: s.style.clone(), linked: extras.linked, findings: extras.findings };
     if let Err(e) = add_history(app, c, item) {
         report("error", serde_json::json!(format!("history: {e}")));
-        keep::fail(); // the words stay on disk until History can hold them
+        keep::fail_unsaved(); // the recording stays on disk until History does
         recover_later(app, c);
         warning = join_notes(warning, Some(format!("Couldn't save this to History ({e}).")));
     }
@@ -862,6 +862,9 @@ fn add_history(app: &AppHandle, c: &Core, item: HistoryItem) -> Result<(), Strin
     h.insert(0, item);
     h.truncate(500);
     let saved = settings::save(&history_path(), &*h);
+    if saved.is_ok() {
+        keep::history_saved();
+    }
     drop(h);
     let _ = app.emit("history-changed", ());
     saved
@@ -869,7 +872,7 @@ fn add_history(app: &AppHandle, c: &Core, item: HistoryItem) -> Result<(), Strin
 
 /// A take stopped on purpose (stop button, Esc while processing) after its words were heard: nothing is
 /// typed, but the words go to History, marked as stopped, so they are not lost.
-fn keep_stopped(app: &AppHandle, c: &Core, s: &Settings, words: &str, seconds: f32, t0: Instant) {
+fn keep_stopped(app: &AppHandle, c: &Arc<Core>, s: &Settings, words: &str, seconds: f32, t0: Instant) {
     // a spoken edit instruction ("make this shorter") is not words anyone would look for
     if words.is_empty() || s.style == "edit" {
         return;
@@ -878,7 +881,8 @@ fn keep_stopped(app: &AppHandle, c: &Core, s: &Settings, words: &str, seconds: f
     let item = HistoryItem { ts: now_ms(), raw: words.into(), text: words.into(), provider: "off".into(), seconds, ms: t0.elapsed().as_millis() as u64, app: if from.is_empty() { "Stopped".into() } else { format!("{from} (stopped)") }, style: s.style.clone(), ..Default::default() };
     if let Err(e) = add_history(app, c, item) {
         report("error", serde_json::json!(format!("history: {e}")));
-        keep::fail();
+        keep::fail_unsaved();
+        recover_later(app, c);
     }
 }
 
@@ -905,7 +909,18 @@ fn done_detail(copied: bool, warning: Option<String>) -> Option<String> {
 fn recover_kept(app: &AppHandle, c: &Arc<Core>) {
     static BUSY: Mutex<()> = Mutex::new(());
     let Some(_one_at_a_time) = BUSY.try_lock() else { return };
-    for (file, audio) in keep::leftovers() {
+    if keep::any_unsaved() {
+        let h = c.history.lock();
+        if settings::save(&history_path(), &*h).is_ok() {
+            keep::history_saved();
+        }
+    }
+    for file in keep::leftovers() {
+        // the speech model works on one thing at a time: a new dictation goes first
+        while *c.mode.lock() != Mode::Idle {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let audio = keep::read(&file).unwrap_or_default();
         if !audio::has_speech(&audio) {
             let _ = std::fs::remove_file(&file);
             continue;
@@ -915,10 +930,13 @@ fn recover_kept(app: &AppHandle, c: &Arc<Core>) {
         report("recover", serde_json::json!({"seconds": audio.len() as f32 / 16_000.0, "ok": heard.as_ref().is_ok_and(|t| !t.is_empty())}));
         match heard {
             Ok(words) if !words.is_empty() => {
-                let item = HistoryItem { ts: now_ms(), raw: words.clone(), text: words, provider: "off".into(), seconds: audio.len() as f32 / 16_000.0, app: "Recovered".into(), style: s.style.clone(), ..Default::default() };
+                let ts = now_ms();
+                let item = HistoryItem { ts, raw: words.clone(), text: words, provider: "off".into(), seconds: audio.len() as f32 / 16_000.0, app: "Recovered".into(), style: s.style.clone(), ..Default::default() };
                 // the file goes only once History holds the words
                 if add_history(app, c, item).is_ok() {
                     let _ = std::fs::remove_file(&file);
+                } else {
+                    c.history.lock().retain(|i| i.ts != ts); // the next try would add it again
                 }
             }
             Ok(_) => {
@@ -1734,7 +1752,11 @@ fn clear_history(c: CoreRef) {
     h.clear();
     if let Err(e) = settings::save(&history_path(), &*h) {
         report("error", serde_json::json!(format!("history: {e}")));
+        let _ = std::fs::remove_file(history_path()); // cleared means gone, also on a full disk
     }
+    // the other places words can be: kept recordings, and a History file that couldn't be read
+    keep::forget();
+    let _ = std::fs::remove_file(settings::unreadable_copy(&history_path()));
 }
 
 #[tauri::command]
@@ -1906,6 +1928,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             let handle = app.handle().clone();
+            keep::adopt(); // before any take can start
 
             if let Some(main) = app.get_webview_window("main") {
                 #[cfg(target_os = "macos")]

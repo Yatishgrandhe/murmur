@@ -172,7 +172,7 @@ it. With no AI connected, Murmur still works and pastes the raw transcript.
 | **Hold** the shortcut, talk, release | Dictate a sentence or a paragraph |
 | **Tap** the shortcut once | Hands-free: talk, then just stop. The take ends after 3 s of quiet, in every app (adjustable from 1.5 to 5 s in **Shortcut → Stop after a pause of**). Tap again to end it at once |
 | Click **■** on the pill | Stop now: while listening, finish at once and write what you said; while transcribing or polishing, drop the result (nothing is pasted, but what you said goes to History marked *stopped*). Also in the menu bar as **Stop Dictation** |
-| **Esc** | Cancel (while listening), or drop the result (while transcribing or polishing) |
+| **Esc** | Cancel (while listening: nothing is kept), or drop the result (while transcribing or polishing: same as **■**) |
 | Say "Hey Murmur" (wake word on) | Starts a hands-free dictation, like the tap. On a Mac you can say it all at once: "Hey Murmur, tell John I'm running late"; on Windows, wait for the pill first. Either way it keeps listening until 3 s of quiet (or your chosen pause), the stop button or the shortcut |
 | Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**). Talking *about* questions ("if I say no questions…") doesn't count |
 | Click **Research** on the pill, or say "research this first" (Prompt Mode) | Searches the web and adds findings with sources under the prompt |
@@ -218,11 +218,11 @@ Murmur lives in the menu bar (or the Windows system tray). From there you can op
 AirPods out of range, the Mac slept), what it heard before that is transcribed and the pill says so. If the text can't be
 pasted it is on the clipboard (the pill says so), and it is always in History. If transcription fails, or Murmur quits or
 crashes while it is working, Murmur keeps that one recording on your computer, transcribes it again a minute later (or at
-the next start) and puts the words in History as *Recovered*. While a take is being processed its audio is in
-`pending.wav` in Murmur's data folder (below), deleted once the words are in History; after a failure it becomes
-`failed.wav`, which holds only the latest failed take and is deleted once it has been transcribed. Audio is never uploaded
-by this (it only goes where your chosen voice engine sends it). A settings or History file that can't be read is renamed
-to `.unreadable` next to it instead of being overwritten.
+the next start) and puts the words in History as *Recovered*. While a take is being processed its audio is in a
+`pending-….wav` file in Murmur's data folder (below), deleted once the words are in History; after a failure it becomes
+`failed-….wav`, deleted once it has been transcribed (at most the latest five are kept). Audio is never uploaded by this
+(it only goes where your chosen voice engine sends it). A settings or History file that can't be read is renamed to
+`.unreadable` next to it instead of being overwritten. Clearing History deletes all of these.
 
 ## How it connects to your plan
 
@@ -315,7 +315,7 @@ src-tauri/src/
   llm.rs       rewrite prompt + styles, Claude Code / Codex / API providers, pre-warming, output cleanup
   cli.rs       finds the claude/codex CLIs (GUI apps get a bare PATH), login status, install/sign-in terminals
   paste.rs     clipboard + ⌘V/Ctrl+V, clipboard restore, macOS Accessibility check
-  keep.rs      keeps a take's audio on disk until its words are in History (pending.wav, failed.wav) and recovers it
+  keep.rs      keeps a take's audio on disk until its words are in History (pending-….wav, failed-….wav) and recovers it
 ui/            overlay pill (canvas waves) and the settings / onboarding window. Plain HTML/CSS/JS, no build step
 ```
 

@@ -118,10 +118,10 @@ def run_app(binary, wav, steps, provider="claude", research="", env=None, limit=
             except ValueError:
                 pass
     # nothing of the test may be left running (the app is gone, so anything still here is a leak)
-    left = subprocess.run(["pgrep", "-f", base], capture_output=True, text=True).stdout.split() + subprocess.run(["pgrep", "-f", LEFTOVER], capture_output=True, text=True).stdout.split()
+    time.sleep(0.5)   # a killed one needs a moment to go
+    left = [pid for what in (base, LEFTOVER, "yes aaaaaaaaaaaaaaaaaaaaaaaa", 'yes {"type":"system","pad"') for pid in subprocess.run(["pgrep", "-f", "--", what], capture_output=True, text=True).stdout.split()]
     for pid in left:
         subprocess.run(["kill", "-9", pid], capture_output=True)
-    subprocess.run(["pkill", "-f", "yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], capture_output=True)   # the noisy fake's own
     r = Run(events, home, fake_dir, peak[0], code)
     r.base = base
     if os.environ.get("KEEP"):
@@ -177,7 +177,8 @@ def s_skip(r, c):
 
 def s_stop(r, c):
     c(not r.delivered and r.results and r.results[0]["data"].get("stopped"), "nothing delivered")
-    c(r.history() == [], "nothing in history")
+    h = r.history()
+    c(len(h) == 1 and "stopped" in h[0]["app"].lower() and h[0]["text"] == h[0]["raw"] and not h[0].get("findings"), "what was said is in History, marked as stopped")
     c(r.of("stop", mode="Processing"), "the stop came from the pill's button during processing")
     c(r.leftovers() == [0], f"no search process left: {r.leftovers()}")
     c(r.left_after_exit == 0, f"nothing left after the app exited: {r.left_after_exit}")
@@ -232,7 +233,7 @@ def s_two_stopped(r, c):
     c(len(r.of("result", stopped=True)) == 1, "the stopped one delivered nothing")
     rs = [x for x in r.probes("#research") if not x["click"]]
     c(rs and rs[0]["found"] and rs[0]["pressed"] == "false", f"second take's button starts off: {[x.get('pressed') for x in rs]}")
-    c([len(x.get("findings", [])) for x in r.history()] == [1], "history has the second prompt only")
+    c([(len(x.get("findings", [])), "stopped" in x["app"].lower()) for x in r.history()] == [(1, False), (0, True)], "History has the second prompt, and the stopped one's words")
     c(r.leftovers() == [0] and r.left_after_exit == 0, f"no process left: {r.leftovers()} / {r.left_after_exit}")
 
 def s_two_skipped(r, c):
