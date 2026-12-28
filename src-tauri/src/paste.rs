@@ -580,6 +580,52 @@ pub fn refocus(target: &crate::apps::Frontmost) -> bool {
     focus::refocus(target)
 }
 
+/// Windows drops synthesised keys aimed at a window that runs as administrator when Murmur doesn't
+/// (UIPI), and says nothing: SendInput reports success and the paste never happens. So the text is
+/// left on the clipboard instead. `None` for either side means unknown, which pastes as before.
+fn uipi_blocks(ours_elevated: Option<bool>, theirs_elevated: Option<bool>) -> bool {
+    ours_elevated == Some(false) && theirs_elevated == Some(true)
+}
+
+/// True when the paste would be swallowed by Windows (see `uipi_blocks`). Always false elsewhere.
+pub fn blocked_by_elevation(target: &crate::apps::Frontmost) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe fn elevated(process: HANDLE) -> Option<bool> {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let ok = GetTokenInformation(token, TokenElevation, (&mut info as *mut TOKEN_ELEVATION).cast(), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+            CloseHandle(token);
+            (ok != 0).then_some(info.TokenIsElevated != 0)
+        }
+        if target.pid <= 0 {
+            return false;
+        }
+        unsafe {
+            let ours = elevated(GetCurrentProcess());
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target.pid as u32);
+            if process.is_null() {
+                return false;
+            }
+            let theirs = elevated(process);
+            CloseHandle(process);
+            uipi_blocks(ours, theirs)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, uipi_blocks(None, None));
+        false
+    }
+}
+
 const REFOCUS_BUDGET: Duration = Duration::from_millis(700);
 const REFOCUS_STEP: Duration = Duration::from_millis(20);
 /// After switching, the app needs a moment to give its window the keyboard again.
@@ -773,6 +819,55 @@ mod tests {
     #[test]
     fn unknown_target_is_left_alone() {
         assert!(refocus(&crate::apps::Frontmost::default()));
+    }
+
+    #[test]
+    fn only_a_higher_privilege_target_blocks_the_paste() {
+        assert!(uipi_blocks(Some(false), Some(true)));
+        assert!(!uipi_blocks(Some(true), Some(true))); // Murmur is elevated too
+        assert!(!uipi_blocks(Some(false), Some(false)));
+        assert!(!uipi_blocks(Some(true), Some(false)));
+        // can't tell: paste as before
+        assert!(!uipi_blocks(None, Some(true)));
+        assert!(!uipi_blocks(Some(false), None));
+        assert!(!blocked_by_elevation(&crate::apps::Frontmost::default()));
+    }
+
+    /// The runner's desktop clipboard is its own; nothing else in the test run touches it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_clipboard_keeps_text_exactly_and_the_stamp_follows_changes() {
+        let mut cb = with_retry(arboard::Clipboard::new).unwrap();
+        // accents, a dash, CJK and an emoji (a UTF-16 surrogate pair)
+        let text = "naïve – 日本語 😀 done";
+        copy(text).unwrap();
+        assert_eq!(with_retry(|| cb.get_text()).unwrap(), text);
+        let stamp = clip::stamp(&mut cb);
+        assert_ne!(stamp, 0);
+        assert_eq!(clip::stamp(&mut cb), stamp, "reading must not change the stamp");
+        let saved = clip::save(&mut cb).expect("text is saved");
+        copy("something else").unwrap();
+        assert!(!untouched(stamp, clip::stamp(&mut cb)));
+        clip::restore(&mut cb, saved);
+        assert_eq!(with_retry(|| cb.get_text()).unwrap(), text);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_refocus_refuses_a_window_that_is_gone() {
+        // a handle that is no window (or was reused by another process) must not be "brought forward"
+        let gone = crate::apps::Frontmost { pid: 4_242, window: 0x7FFF_FFF0, ..Default::default() };
+        assert!(!refocus(&gone));
+        let wrong_owner = crate::apps::Frontmost { pid: 4_242, window: unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow() } as isize, ..Default::default() };
+        assert!(!refocus(&wrong_owner));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_focus_and_elevation_checks_run_on_a_desktop() {
+        let _ = focused_accepts_text(); // any answer, but no crash
+        let me = crate::apps::Frontmost { pid: std::process::id() as i32, ..Default::default() };
+        assert!(!blocked_by_elevation(&me), "a process is never blocked from itself");
     }
 
     /// Uses a private pasteboard, never the user's clipboard.

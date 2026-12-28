@@ -348,29 +348,65 @@ mod tests {
     }
 }
 
-/// Accuracy eval: `MURMUR_EVAL=set.json MURMUR_TUNE="beam=5" MURMUR_VOCAB="A,B" cargo test --release
-/// --lib eval -- --ignored --nocapture` prints one JSON line per clip: {wav, hyp, ms}.
+/// Accuracy eval: `MURMUR_EVAL=set.json MURMUR_TUNES="default~;beam5~beam=5" MURMUR_VOCAB="A,B" cargo test --release
+/// --lib eval -- --ignored --nocapture` prints one JSON line per clip and setting: {wav, cfg, hyp, ms, ms_all}.
+/// `MURMUR_TUNES` is `name~spec` pairs split by `;` (`MURMUR_TUNE=spec` alone runs one unnamed setting).
+/// Settings run one after another on each clip, `MURMUR_REPS=n` times round, so GPU load from other
+/// programs lands on every setting alike; `ms` is the first pass, `ms_all` every pass.
 /// `MURMUR_MODEL=other.bin` tries another model, `MURMUR_CPU=1 MURMUR_THREADS=4` runs without the GPU.
+/// Run with `MURMUR_EVAL_SKIP_WARM=1` to skip the three untimed warm-up clips. See docs/accuracy.md.
 #[cfg(test)]
 mod eval {
     #[test]
     #[ignore]
     fn eval() {
         let Ok(set) = std::env::var("MURMUR_EVAL") else { return };
-        let tune = super::Tuning::parse(&std::env::var("MURMUR_TUNE").unwrap_or_default());
+        let spec = std::env::var("MURMUR_TUNES").unwrap_or_default();
+        let mut tunes: Vec<(String, super::Tuning)> = spec.split(';').filter(|x| !x.is_empty()).map(|kv| {
+            let (name, s) = kv.split_once('~').unwrap_or((kv, ""));
+            (name.to_string(), super::Tuning::parse(s))
+        }).collect();
+        if tunes.is_empty() {
+            tunes.push((String::new(), super::Tuning::parse(&std::env::var("MURMUR_TUNE").unwrap_or_default())));
+        }
+        let reps: usize = std::env::var("MURMUR_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
         let vocab: Vec<String> = std::env::var("MURMUR_VOCAB").unwrap_or_default().split(',').filter(|w| !w.is_empty()).map(String::from).collect();
         super::init(None);
         let t = std::time::Instant::now();
         super::load().unwrap();
         println!("LOAD {}", t.elapsed().as_millis());
         let items: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(set).unwrap()).unwrap();
+        let read = |wav: &str| -> Vec<f32> {
+            let mut r = hound::WavReader::open(wav).unwrap();
+            r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect()
+        };
+        // new shapes compile Metal pipelines on first use: keep that out of the timings
+        if std::env::var_os("MURMUR_EVAL_SKIP_WARM").is_none() {
+            for it in items.iter().take(3) {
+                let x = read(it["wav"].as_str().unwrap());
+                for (_, tune) in &tunes {
+                    let _ = super::transcribe_with(&x, &vocab, tune);
+                }
+            }
+        }
         for it in items {
             let wav = it["wav"].as_str().unwrap();
-            let mut r = hound::WavReader::open(wav).unwrap();
-            let x: Vec<f32> = r.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect();
-            let t = std::time::Instant::now();
-            let hyp = super::transcribe_with(&x, &vocab, &tune).unwrap_or_else(|e| format!("ERROR {e}"));
-            println!("EVAL {}", serde_json::json!({"wav": wav, "hyp": hyp, "ms": t.elapsed().as_millis() as u64}));
+            let x = read(wav);
+            let mut hyps = vec![String::new(); tunes.len()];
+            let mut ms: Vec<Vec<u64>> = vec![Vec::new(); tunes.len()];
+            for rep in 0..reps {
+                for (i, (_, tune)) in tunes.iter().enumerate() {
+                    let t = std::time::Instant::now();
+                    let hyp = super::transcribe_with(&x, &vocab, tune).unwrap_or_else(|e| format!("ERROR {e}"));
+                    ms[i].push(t.elapsed().as_millis() as u64);
+                    if rep == 0 {
+                        hyps[i] = hyp;
+                    }
+                }
+            }
+            for (i, (name, _)) in tunes.iter().enumerate() {
+                println!("EVAL {}", serde_json::json!({"wav": wav, "cfg": name, "hyp": hyps[i], "ms": ms[i][0], "ms_all": ms[i]}));
+            }
         }
         super::shutdown();
     }

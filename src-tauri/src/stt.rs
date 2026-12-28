@@ -371,7 +371,7 @@ mod win {
         SpeechRecognizer::new()
     }
 
-    fn friendly(e: &windows::core::Error) -> String {
+    pub(super) fn friendly(e: &windows::core::Error) -> String {
         if e.code().0 == PRIVACY_NOT_ACCEPTED {
             PRIVACY_HINT.into()
         } else {
@@ -580,5 +580,14 @@ mod tests {
     fn locales() {
         assert_eq!(locale_tag("en"), Some("en-US"));
         assert_eq!(locale_tag("auto"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_speech_errors_are_explained() {
+        use windows::core::{Error, HRESULT};
+        // Settings › Privacy & security › Speech › Online speech recognition is off
+        assert_eq!(win::friendly(&Error::from(HRESULT(0x8004_5509_u32 as i32))), win::PRIVACY_HINT);
+        assert!(win::friendly(&Error::from(HRESULT(0x8000_4005_u32 as i32))).starts_with("Windows speech recognition failed:"));
     }
 }

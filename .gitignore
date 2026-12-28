@@ -8,3 +8,4 @@ src-tauri/resources/*.bin
 src-tauri/resources/*.part
 graphify-out/
 .claude/
+__pycache__/

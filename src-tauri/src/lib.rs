@@ -745,6 +745,10 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
         // nowhere to type (desktop, a button, nothing focused): don't fire a paste into nothing,
         // just leave the dictation on the clipboard and say so
         (copied, warning) = copy_instead(&text, warning);
+    } else if paste::accessibility_ok() && paste::blocked_by_elevation(target) {
+        // Windows silently drops keys sent to an app running as administrator: leave the text on the clipboard and say so
+        const NOTE: &str = "This app runs as administrator, so Windows blocks typing into it. The text is on your clipboard: Ctrl+V.";
+        (copied, warning) = copy_instead(&text, Some(warning.map_or_else(|| NOTE.to_string(), |w| format!("{NOTE} {w}"))));
     } else if paste::accessibility_ok() {
         if let Err(e) = paste::paste(&text, s.restore_clipboard) {
             warning = Some(match paste::copy(&text) {
@@ -1236,6 +1240,13 @@ fn raise_overlay(w: &tauri::WebviewWindow) {
     let _ = w.set_always_on_top(true);
 }
 
+/// Top-left (physical pixels) of the pill: centred in the work area, 64 logical pixels above its bottom edge.
+/// `logical` is the pill's size in logical pixels, `scale` the monitor's.
+fn overlay_origin(work_pos: (i32, i32), work_size: (u32, u32), logical: (f64, f64), scale: f64) -> (i32, i32) {
+    let (w, h) = ((logical.0 * scale).round() as i32, (logical.1 * scale).round() as i32);
+    (work_pos.0 + (work_size.0 as i32 - w) / 2, work_pos.1 + work_size.1 as i32 - h - (64.0 * scale) as i32)
+}
+
 fn position_overlay(app: &AppHandle) {
     let Some(w) = app.get_webview_window("overlay") else { return };
     let cursor = app.cursor_position().ok();
@@ -1252,9 +1263,10 @@ fn position_overlay(app: &AppHandle) {
     let (Some(m), Ok(size)) = (mon, w.outer_size()) else { return };
     // work area = the monitor minus the taskbar (Windows) or Dock and menu bar (macOS), so the pill sits above it
     let wa = m.work_area();
-    let (pos, sz, scale) = (&wa.position, &wa.size, m.scale_factor());
-    let x = pos.x + (sz.width as i32 - size.width as i32) / 2;
-    let y = pos.y + sz.height as i32 - size.height as i32 - (64.0 * scale) as i32;
+    // Its logical size, scaled for the monitor it is going to: on Windows the window is resized to that monitor's scale
+    // once it arrives, so the size it has now (the old monitor's) would centre it wrongly.
+    let own = w.scale_factor().unwrap_or(1.0).max(0.1);
+    let (x, y) = overlay_origin((wa.position.x, wa.position.y), (wa.size.width, wa.size.height), (size.width as f64 / own, size.height as f64 / own), m.scale_factor());
     let _ = w.set_position(PhysicalPosition::new(x, y));
     raise_overlay(&w);
 }
@@ -1864,6 +1876,32 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pill_is_centred_for_the_monitor_it_goes_to() {
+        // 520 x 150 logical, 1920 x 1040 work area at 100%: centred, 64 px above the bottom
+        assert_eq!(overlay_origin((0, 0), (1920, 1040), (520.0, 150.0), 1.0), (700, 826));
+        // the same pill on a second monitor to the right at 200% (its work area 3840 x 2080 from x = 1920):
+        // 1040 x 300 physical there, not the 520 x 150 it had on the first monitor
+        assert_eq!(overlay_origin((1920, 0), (3840, 2080), (520.0, 150.0), 2.0), (1920 + 1400, 2080 - 300 - 128));
+        // a monitor left of the first one has negative coordinates
+        assert_eq!(overlay_origin((-1280, 0), (1280, 984), (520.0, 150.0), 1.0), (-1280 + 380, 770));
+        // 125% and 150% round to whole pixels
+        assert_eq!(overlay_origin((0, 0), (1536, 816), (520.0, 150.0), 1.25), ((1536 - 650) / 2, 816 - 188 - 80));
+    }
+
+    /// The overlay is 520 px wide and its position maths assumes the same window on every platform.
+    #[test]
+    fn windows_config_keeps_the_overlay_of_the_base_config() {
+        let load = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+        let (base, win) = (load(include_str!("../tauri.conf.json")), load(include_str!("../tauri.windows.conf.json")));
+        let overlay = |v: &serde_json::Value| v["app"]["windows"].as_array().unwrap().iter().find(|w| w["label"] == "overlay").cloned().expect("overlay window");
+        let (b, w) = (overlay(&base), overlay(&win));
+        for key in ["url", "width", "height", "decorations", "transparent", "alwaysOnTop", "skipTaskbar", "resizable", "focusable", "visible"] {
+            assert_eq!(b[key], w[key], "overlay {key} differs between tauri.conf.json and tauri.windows.conf.json");
+        }
+        assert_eq!(w["width"], 520);
+    }
 
     #[test]
     fn wake_check_engine_follows_language() {

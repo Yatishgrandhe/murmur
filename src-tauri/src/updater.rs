@@ -177,6 +177,7 @@ pub fn install_on_quit() {
     if let Some((update, bytes)) = READY.lock().take() {
         crate::report("update_install_on_quit", serde_json::json!({"version": update.version}));
         crate::local_stt::shutdown();
-        let _ = update.install(bytes);
+        // Windows: the installer reopens Murmur afterwards unless told not to, and this is a quit
+        let _ = update.restart_after_install(false).install(bytes);
     }
 }
