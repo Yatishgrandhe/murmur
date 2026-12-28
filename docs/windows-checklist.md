@@ -12,8 +12,8 @@ If a step doesn't look like the "You should see" line, write down the step numbe
    *You should see:* a pill at the bottom centre of the screen with moving waves, then your sentence typed in Notepad. The pill goes away on its own.
 4. **No stuck keys.** Straight after step 3, type `hello` in Notepad.
    *You should see:* `hello` in lower case, and the Start menu did not open.
-5. **Your clipboard comes back.** In Notepad type `ABC`, select it, press Ctrl+C. Dictate a sentence as in step 3. Wait 3 seconds, click an empty line, press Ctrl+V.
-   *You should see:* `ABC`, not the sentence.
+5. **Your clipboard comes back.** In the Murmur window open *Shortcut* and turn on *Restore my old clipboard* (it is off by default). In Notepad type `ABC`, select it, press Ctrl+C. Dictate a sentence as in step 3. Wait 3 seconds, click an empty line, press Ctrl+V.
+   *You should see:* `ABC`, not the sentence. (With the setting off, the sentence is what you should get.)
 6. **Administrator apps.** Search the Start menu for Notepad, right-click it, choose *Run as administrator*, click inside it, dictate a sentence.
    *You should see:* nothing typed, the pill saying the app runs as administrator and the text is on your clipboard. Press Ctrl+V: the sentence appears. Close that Notepad.
 7. **Prompt Mode.** Right-click the tray icon and tick *Prompt Mode: turn speech into AI prompts*. Click in Notepad, hold the shortcut and say "My app shows an error when I upgrade to the latest version of the library and I am not sure which version to pick". Let go.
