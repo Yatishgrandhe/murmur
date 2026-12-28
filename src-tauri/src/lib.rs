@@ -1017,6 +1017,9 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
         report("exit", serde_json::json!(null));
         return app.exit(0);
     }
+    if let Some(n) = std::env::var("MURMUR_SELFTEST_SOAK").ok().and_then(|v| v.parse::<u32>().ok()) {
+        return soak(&app, &c, samples, rate, n);
+    }
     // MURMUR_SELFTEST_MIC: open the real microphone instead (what happens on a computer without one?)
     if std::env::var_os("MURMUR_SELFTEST_MIC").is_none() {
         *c.test_audio.lock() = Some((samples, rate));
@@ -1043,6 +1046,43 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
     report("windows:done", window_states(&app));
     std::thread::sleep(Duration::from_millis(2500));
     report("exit", serde_json::json!(null));
+    app.exit(0);
+}
+
+/// MURMUR_SELFTEST_SOAK=N: N dictations of the clip in a row (leaks, leftover helpers, memory growth),
+/// with an external sampler watching this process. 0 = hold still instead: MURMUR_SOAK_LISTEN=secs keeps
+/// one take open that long, otherwise the app just idles for MURMUR_SOAK_IDLE secs (default 300).
+fn soak(app: &AppHandle, c: &Arc<Core>, samples: Vec<f32>, rate: u32, n: u32) {
+    let secs = samples.len() as f32 / rate as f32;
+    let env_secs = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    if n == 0 {
+        if let Some(l) = std::env::var("MURMUR_SOAK_LISTEN").ok().and_then(|v| v.parse::<f32>().ok()) {
+            *c.test_audio.lock() = Some((samples, rate));
+            on_press(app);
+            report("soak", serde_json::json!({"state": "listening"}));
+            std::thread::sleep(Duration::from_secs_f32(l));
+            on_release(app);
+        } else {
+            report("soak", serde_json::json!({"state": "idle"}));
+            std::thread::sleep(Duration::from_secs_f32(env_secs("MURMUR_SOAK_IDLE", 300.0)));
+        }
+        return app.exit(0);
+    }
+    for i in 1..=n {
+        *c.test_audio.lock() = Some((samples.clone(), rate));
+        on_press(app);
+        std::thread::sleep(Duration::from_secs_f32(secs + 0.2));
+        on_release(app);
+        let t = Instant::now();
+        while *c.mode.lock() != Mode::Idle && t.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        report("soak", serde_json::json!({"i": i, "ms": t.elapsed().as_millis() as u64}));
+        // the pill shows the result for a moment, like it does after a real dictation
+        std::thread::sleep(Duration::from_secs_f32(env_secs("MURMUR_SOAK_GAP", 1.0)));
+    }
+    report("soak", serde_json::json!({"state": "done"}));
+    std::thread::sleep(Duration::from_secs_f32(env_secs("MURMUR_SOAK_IDLE", 60.0)));
     app.exit(0);
 }
 
