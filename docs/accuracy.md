@@ -65,6 +65,10 @@ Paired difference against the default, WER points (negative = better), `*` = int
 
 Invented text on the 12 nothing-said clips (clips with any text / words): default 1 / 13, q8_0 1 / 1, beam 5 2 / 10, beam 3 2 / 19, no fallback 2 / 19, base 3 / 9, large-v3-turbo 3 / 42.
 
+The default's one hit is the clip of distant babble, which does contain (unintelligible) voices: it wrote nothing on silence, room tone, fans, hum, clicks or thumps.
+
+The prompt's cost on accented conversation comes mostly from three of the 20 clips (edacc-1355, edacc-3916, edacc-224), one of which lost the first half of its sentence.
+
 | model | file / installer cost | peak memory | median ms (p95), all clips | median, clips under 8 s |
 |---|---|---|---|---|
 | base.en q5_1 | 57 MB (-124 MB) | 365 MB | 49 (94) | 45 |
