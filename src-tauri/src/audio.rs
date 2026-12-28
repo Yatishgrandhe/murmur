@@ -15,25 +15,41 @@ type Captured = Result<(Vec<f32>, u32), String>;
 pub struct Recording {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<Captured>>,
+    /// Set when the microphone stopped sending audio mid-take (unplugged, AirPods dropped, Mac slept).
+    lost: Arc<AtomicBool>,
 }
 
 impl Recording {
     /// Starts capturing. `on_level` is called ~30×/s with a 0..1 loudness value; `on_fail` once if
-    /// the microphone can't be opened (`finish` then returns the reason).
+    /// the microphone can't be opened (`finish` then returns the reason) or stops sending audio
+    /// mid-take (`finish` then returns what was captured, and `lost` says so).
     pub fn start(on_level: impl Fn(f32) + Send + 'static, on_fail: impl FnOnce() + Send + 'static) -> Recording {
         let stop = Arc::new(AtomicBool::new(false));
-        let s2 = stop.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let (s2, l2) = (stop.clone(), lost.clone());
         let handle = std::thread::Builder::new()
             .name("murmur-mic".into())
             .spawn(move || {
-                let res = capture(s2, on_level);
+                let mut on_fail = Some(on_fail);
+                let res = capture(s2, l2, on_level, || {
+                    if let Some(f) = on_fail.take() {
+                        f()
+                    }
+                });
                 if res.is_err() {
-                    on_fail();
+                    if let Some(f) = on_fail.take() {
+                        f()
+                    }
                 }
                 res
             })
             .expect("spawn mic thread");
-        Recording { stop, handle: Some(handle) }
+        Recording { stop, handle: Some(handle), lost }
+    }
+
+    /// Whether the microphone dropped out during this take; read it after `finish` (keep the flag first).
+    pub fn lost_flag(&self) -> Arc<AtomicBool> {
+        self.lost.clone()
     }
 
     /// Stops and returns 16 kHz mono samples.
@@ -63,7 +79,7 @@ impl Recording {
             .name("murmur-feed".into())
             .spawn(move || Ok((feed(s2, lead, rx, on_level), 16_000)))
             .expect("spawn feed thread");
-        Recording { stop, handle: Some(handle) }
+        Recording { stop, handle: Some(handle), lost: Arc::default() }
     }
 }
 
@@ -121,7 +137,8 @@ pub static LAST_DEVICE: Mutex<String> = Mutex::new(String::new());
 pub fn stream_mic(stop: Arc<AtomicBool>, mut on_chunk: impl FnMut(&[f32])) -> Result<(), String> {
     let buf: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
     let level = Arc::new(AtomicU32::new(0));
-    let (stream, rate) = open_input(buf.clone(), level)?;
+    let gone = Arc::new(AtomicBool::new(false));
+    let (stream, rate) = open_input(buf.clone(), level, gone.clone())?;
     // Windows privacy settings that block the mic make it deliver exact zeros forever.
     // ~3 s of them in a row means "blocked", so report it instead of listening to nothing.
     let mut zero_run = 0usize;
@@ -129,7 +146,7 @@ pub fn stream_mic(stop: Arc<AtomicBool>, mut on_chunk: impl FnMut(&[f32])) -> Re
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(33));
         let raw = std::mem::take(&mut *buf.lock());
-        if raw.is_empty() && last_audio.elapsed() > MIC_SILENT {
+        if gone.load(Ordering::SeqCst) || (raw.is_empty() && last_audio.elapsed() > MIC_SILENT) {
             // unplugged, or switched off: the stream never recovers, so let the caller reopen it
             return Err("The microphone stopped sending audio".into());
         }
@@ -158,6 +175,12 @@ pub fn stream_mic(stop: Arc<AtomicBool>, mut on_chunk: impl FnMut(&[f32])) -> Re
 /// means it's gone.
 const MIC_SILENT: Duration = Duration::from_secs(3);
 
+/// Whether a microphone that has been quiet for `silent` is gone. One that never sent anything gets
+/// longer: Bluetooth headsets take a few seconds to switch to their microphone.
+fn dropped_out(had_audio: bool, silent: Duration) -> bool {
+    silent > if had_audio { MIC_SILENT } else { Duration::from_secs(10) }
+}
+
 fn no_mic_message() -> String {
     "No microphone found. Connect one, or AirPods or a headset, and try again.".into()
 }
@@ -172,7 +195,7 @@ fn open_error(e: impl std::fmt::Display, any_input: bool) -> String {
     }
 }
 
-fn open_input(buf: Arc<Mutex<Vec<f32>>>, level: Arc<AtomicU32>) -> Result<(cpal::Stream, u32), String> {
+fn open_input(buf: Arc<Mutex<Vec<f32>>>, level: Arc<AtomicU32>, gone: Arc<AtomicBool>) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     let dev = host.default_input_device().ok_or_else(no_mic_message)?;
     let cfg = dev
@@ -181,7 +204,11 @@ fn open_input(buf: Arc<Mutex<Vec<f32>>>, level: Arc<AtomicU32>) -> Result<(cpal:
     *LAST_DEVICE.lock() = format!("{} · {} Hz · {} ch · {:?}", dev.name().unwrap_or_default(), cfg.sample_rate().0, cfg.channels(), cfg.sample_format());
     let rate = cfg.sample_rate().0;
     let ch = cfg.channels() as usize;
-    let err_fn = |e| eprintln!("murmur: audio stream error: {e}");
+    // the device went away (unplugged, AirPods out of range): the stream will never deliver again
+    let err_fn = move |e: cpal::StreamError| {
+        eprintln!("murmur: audio stream error: {e}");
+        gone.store(true, Ordering::SeqCst);
+    };
     let stream_cfg: cpal::StreamConfig = cfg.clone().into();
 
     macro_rules! build {
@@ -210,10 +237,11 @@ fn open_input(buf: Arc<Mutex<Vec<f32>>>, level: Arc<AtomicU32>) -> Result<(cpal:
     Ok((stream, rate))
 }
 
-fn capture(stop: Arc<AtomicBool>, on_level: impl Fn(f32)) -> Captured {
+fn capture(stop: Arc<AtomicBool>, lost: Arc<AtomicBool>, on_level: impl Fn(f32), mut on_lost: impl FnMut()) -> Captured {
     let buf: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 30)));
     let level = Arc::new(AtomicU32::new(0));
-    let (stream, rate) = open_input(buf.clone(), level.clone())?;
+    let gone = Arc::new(AtomicBool::new(false));
+    let (stream, rate) = open_input(buf.clone(), level.clone(), gone.clone())?;
 
     let (mut got, mut last_audio) = (0, Instant::now());
     while !stop.load(Ordering::SeqCst) {
@@ -221,9 +249,13 @@ fn capture(stop: Arc<AtomicBool>, on_level: impl Fn(f32)) -> Captured {
         let len = buf.lock().len();
         if len > got {
             (got, last_audio) = (len, Instant::now());
-        } else if last_audio.elapsed() > MIC_SILENT {
-            // unplugged mid-take: the meter would stay where it was and the take would never go quiet
+        } else if gone.load(Ordering::SeqCst) || dropped_out(got > 0, last_audio.elapsed()) {
+            // unplugged mid-take (or the Mac slept and the stream died): the meter would stay where it was
+            // and the take would never go quiet, so end it now with what was captured
             level.store(0, Ordering::Relaxed);
+            if !lost.swap(true, Ordering::SeqCst) {
+                on_lost();
+            }
         }
         on_level(f32::from_bits(level.load(Ordering::Relaxed)));
     }
@@ -276,7 +308,7 @@ impl Recording {
             samples.truncate(played);
             Ok((samples, rate))
         });
-        Recording { stop, handle: Some(handle) }
+        Recording { stop, handle: Some(handle), lost: Arc::default() }
     }
 }
 
@@ -423,6 +455,15 @@ pub fn blip(kind: Blip) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_microphone_that_stops_is_noticed_but_a_slow_one_is_not() {
+        let s = Duration::from_secs;
+        assert!(!dropped_out(true, s(2)));
+        assert!(dropped_out(true, s(4)), "AirPods out of range mid-take");
+        assert!(!dropped_out(false, s(4)), "a headset still switching on");
+        assert!(dropped_out(false, s(11)));
+    }
 
     #[test]
     fn resample_lengths() {

@@ -200,33 +200,57 @@ pub struct HistoryItem {
 }
 
 pub fn load<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let Ok(bytes) = std::fs::read(path) else { return T::default() };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            // the next save would replace this file with an empty one: keep what is there (an empty or
+            // blank file has nothing worth keeping)
+            if !bytes.iter().all(u8::is_ascii_whitespace) {
+                let _ = std::fs::rename(path, unreadable_copy(path));
+            }
+            T::default()
+        }
+    }
 }
 
-pub fn save<T: Serialize>(path: &Path, v: &T) {
+/// Where `load` leaves a file it couldn't read (history.json → history.unreadable).
+pub fn unreadable_copy(path: &Path) -> PathBuf {
+    path.with_extension("unreadable")
+}
+
+/// Writes the new file beside the old one and swaps them, so the old file stays whole if the disk is
+/// full or the app dies half way. Err says why nothing was saved.
+pub fn save<T: Serialize>(path: &Path, v: &T) -> Result<(), String> {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Ok(b) = serde_json::to_vec_pretty(v) {
-        let tmp = path.with_extension("tmp");
-        let wrote_tmp = std::fs::write(&tmp, &b).is_ok();
-        if wrote_tmp {
-            // Windows can refuse the rename for a moment while another process has the file open
-            for attempt in 0..3 {
-                if std::fs::rename(&tmp, path).is_ok() {
-                    return;
-                }
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                }
-            }
+    let b = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(&b)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        // never write over the old file instead: on a full disk that empties it
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    // Windows can refuse the rename for a moment while another process has the file open
+    for attempt in 0..3 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
         }
-        // rename keeps failing: write the file directly
-        let _ = std::fs::write(path, &b);
-        if wrote_tmp {
-            let _ = std::fs::remove_file(&tmp);
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
     }
+    // the rename keeps failing: the new file is complete in `tmp`, so writing over the old one needs
+    // no more room than it had, and `tmp` stays if that fails too
+    std::fs::write(path, &b).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
 }
 
 pub fn config_dir() -> PathBuf {
@@ -316,6 +340,56 @@ mod tests {
         assert_eq!(Settings { end_pause_ms: 60_000, ..Default::default() }.normalized().end_pause_ms, END_PAUSE_RANGE.1);
         assert_eq!(normalize_wake_phrase("  , "), "Hey Murmur");
         assert_eq!(normalize_wake_phrase("Okay   Murmur"), "Okay Murmur");
+    }
+
+    /// A small volume that is genuinely full (MURMUR_FULL_DISK_DIR=/Volumes/...): saving must leave the
+    /// file that was there whole, and say it failed.
+    #[test]
+    #[ignore]
+    fn a_full_disk_keeps_the_old_file() {
+        let Some(dir) = std::env::var_os("MURMUR_FULL_DISK_DIR") else { return };
+        let path = PathBuf::from(dir).join("history.json");
+        let old: Vec<String> = (0..20).map(|i| format!("word {i}")).collect();
+        std::fs::write(&path, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let big: Vec<String> = (0..200_000).map(|i| format!("a longer entry number {i}")).collect();
+        let _ = save(&path, &big);
+        let now: Vec<String> = serde_json::from_slice(&std::fs::read(&path).unwrap_or_default()).unwrap_or_default();
+        assert_eq!(now, old, "the saved file was lost: {} bytes left", std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+    }
+
+    #[test]
+    fn a_save_that_cannot_finish_leaves_the_old_file_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        save(&path, &vec!["first".to_string()]).unwrap();
+        // the new file can't be written (a folder is in its way): the old one must not be touched
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(save(&path, &vec!["second".to_string(), "third".to_string()]).is_err());
+        let now: Vec<String> = load(&path);
+        assert_eq!(now, vec!["first".to_string()]);
+        // and once it can, it saves, leaving no temporary file behind
+        std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+        save(&path, &vec!["second".to_string()]).unwrap();
+        assert_eq!(load::<Vec<String>>(&path), vec!["second".to_string()]);
+        assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_kept_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        std::fs::write(&path, b"[{\"ts\": 1, \"raw\": \"words I said").unwrap(); // cut off half way
+        assert!(load::<Vec<String>>(&path).is_empty());
+        assert_eq!(std::fs::read(unreadable_copy(&path)).unwrap(), b"[{\"ts\": 1, \"raw\": \"words I said");
+        // the app then saves a new history: the old bytes are still there to be recovered
+        save(&path, &vec!["new".to_string()]).unwrap();
+        assert!(unreadable_copy(&path).exists());
+        // a missing or empty file has nothing to keep
+        let other = dir.path().join("settings.json");
+        assert!(load::<Vec<String>>(&other).is_empty());
+        std::fs::write(&other, b"  \n").unwrap();
+        assert!(load::<Vec<String>>(&other).is_empty());
+        assert!(!unreadable_copy(&other).exists());
     }
 
     fn from_file(json: &str) -> Settings {
