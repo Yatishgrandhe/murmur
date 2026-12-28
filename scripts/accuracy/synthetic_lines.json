@@ -1,0 +1,72 @@
+{
+ "voices": ["Samantha", "Daniel", "Karen", "Moira", "Rishi", "Tessa"],
+ "vocab": ["Murmur", "Tauri", "Priya Raghunathan", "Siobhan O'Malley", "Wojciech Kowalczyk", "Nguyen", "Oluwaseun", "Kubernetes", "kubectl", "PostgreSQL", "GraphQL", "OAuth", "Supabase", "Vercel", "Figma", "whisper.cpp", "Cloudflare", "Xcode", "TypeScript", "Zürich", "Cazadero", "Anselm Hartwell", "Beatriz Okonkwo", "Tuesday standup", "Yatish"],
+ "lines": {
+  "names": [
+   "Send the invoice to Priya Raghunathan and copy Siobhan O'Malley.",
+   "Ask Wojciech Kowalczyk whether the Zürich trip is still on.",
+   "Nguyen and Oluwaseun will present the roadmap on Thursday.",
+   "Tell Anselm Hartwell that Beatriz Okonkwo approved the budget.",
+   "I grew up near Cazadero, north of San Francisco.",
+   "Murmur should paste the text where the cursor is.",
+   "Yatish asked me to review the pull request before lunch.",
+   "Have Siobhan call Wojciech about the contract renewal.",
+   "Priya and Beatriz are flying to Zürich on Monday morning.",
+   "The Tuesday standup moved to ten thirty because of Oluwaseun's flight."
+  ],
+  "code": [
+   "Open the Tauri config and bump the whisper.cpp version.",
+   "Run kubectl get pods and check that the Kubernetes cluster is healthy.",
+   "The PostgreSQL migration failed because the GraphQL schema changed.",
+   "Add OAuth to the Supabase project, then deploy it on Vercel.",
+   "Export the Figma file and attach it to the Cloudflare ticket.",
+   "Fix the TypeScript error in the Xcode build before you push.",
+   "Run cargo clippy and then cargo test in release mode.",
+   "Rename the main branch and force push the tags to origin.",
+   "The API returns JSON with a nested array of user IDs.",
+   "Set the environment variable to true and restart the dev server."
+  ],
+  "numbers": [
+   "The invoice total is $1,249.50, due on March 14th, 2027.",
+   "Call me at 3:30 PM after the standup.",
+   "We shipped 2,300 units in the first quarter, up 18% from last year.",
+   "The meeting is on December 5th at 9:15 AM in room 204.",
+   "Transfer $75 to the shared account by the 3rd of next month.",
+   "The flight lands at 6:45 PM and the hotel is at 1600 Pine Street.",
+   "It costs $4.99 a month or $49 for the year.",
+   "Her flight number is 482 and the gate is B17.",
+   "The temperature dropped to 12 degrees by 7 AM on January 9th.",
+   "In 1999 the fund was worth $30 million, and by 2024 it was worth $2.4 billion."
+  ],
+  "commands": [
+   "Make this shorter and more formal.",
+   "Reply to Sam and say I'll be there at noon.",
+   "Add milk, eggs and coffee to the shopping list.",
+   "Remind me to call the dentist tomorrow morning.",
+   "Delete the last sentence and start a new paragraph.",
+   "Schedule a thirty minute call with the design team on Friday.",
+   "Translate the previous message into a friendlier tone.",
+   "Summarize the thread in three bullet points."
+  ],
+  "short": [
+   "Yes.",
+   "Sounds good.",
+   "Thanks, see you tomorrow.",
+   "Okay, let's do it.",
+   "No problem at all.",
+   "I'll be five minutes late.",
+   "Can you send me the link?",
+   "Not today, maybe next week."
+  ],
+  "pauses": [
+   "Hi Sam, [[slnc 1500]] I wanted to follow up on yesterday's meeting. [[slnc 2000]] Can we move it to Friday?",
+   "Thanks for the update. [[slnc 2500]] I'll review the draft tonight [[slnc 1500]] and send my notes in the morning.",
+   "Quick note for the team. [[slnc 1200]] The release is delayed by one day [[slnc 3000]] because the signing step failed.",
+   "Dear Priya, [[slnc 2000]] thank you for the introduction. [[slnc 1500]] I will reach out to Wojciech this week.",
+   "Let's plan the offsite. [[slnc 2200]] We need a venue, [[slnc 1200]] a caterer, [[slnc 1200]] and a date that works for everyone.",
+   "Reminder, [[slnc 1800]] the invoice from Cloudflare is due Friday. [[slnc 2600]] Please approve it before then.",
+   "Good morning. [[slnc 3500]] The build is green again, [[slnc 1500]] so you can merge when ready.",
+   "I think we should wait. [[slnc 2800]] The numbers look off, [[slnc 1500]] and I'd like Beatriz to double check them."
+  ]
+ }
+}
