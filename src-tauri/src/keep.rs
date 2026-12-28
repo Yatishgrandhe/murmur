@@ -10,7 +10,7 @@
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_FAILED: usize = 5;
 
@@ -21,6 +21,8 @@ thread_local! {
 /// Failed takes whose words History already shows but couldn't write to disk yet: transcribing them
 /// again would only add them twice, so they wait for the next save that works.
 static IN_HISTORY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// History shows words that aren't on disk yet. Its own flag: on a full disk there is no recording either.
+static UNSAVED: AtomicBool = AtomicBool::new(false);
 
 fn dir() -> PathBuf {
     crate::settings::data_dir()
@@ -94,6 +96,7 @@ pub fn fail() {
 
 /// This thread's take is in History, but History couldn't be written to disk: keep the recording until it is.
 pub fn fail_unsaved() {
+    UNSAVED.store(true, Ordering::SeqCst);
     if let Some(p) = CURRENT.with(|c| c.borrow_mut().take()).and_then(|p| to_failed(&p)) {
         IN_HISTORY.lock().push(p);
     }
@@ -101,11 +104,12 @@ pub fn fail_unsaved() {
 
 /// Whether any words are in History but not on disk yet.
 pub fn any_unsaved() -> bool {
-    !IN_HISTORY.lock().is_empty()
+    UNSAVED.load(Ordering::SeqCst)
 }
 
 /// History is on disk, with everything it shows.
 pub fn history_saved() {
+    UNSAVED.store(false, Ordering::SeqCst);
     for p in IN_HISTORY.lock().drain(..) {
         let _ = std::fs::remove_file(p);
     }
@@ -149,6 +153,7 @@ fn leftovers_in(dir: &Path, held: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The person cleared History: the recordings go too.
 pub fn forget() {
+    UNSAVED.store(false, Ordering::SeqCst);
     IN_HISTORY.lock().clear();
     for p in files(&dir(), "failed") {
         let _ = std::fs::remove_file(p);

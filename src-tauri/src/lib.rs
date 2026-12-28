@@ -913,6 +913,8 @@ fn recover_kept(app: &AppHandle, c: &Arc<Core>) {
         let h = c.history.lock();
         if settings::save(&history_path(), &*h).is_ok() {
             keep::history_saved();
+        } else {
+            recover_later(app, c); // still full: again in a minute, until it works
         }
     }
     for file in keep::leftovers() {
