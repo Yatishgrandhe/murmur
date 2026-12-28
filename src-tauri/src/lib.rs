@@ -136,9 +136,12 @@ struct Phase {
 
 /// Bumped on every phase change; a scheduled dismiss only fires if nothing newer was shown.
 static PHASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The phase shown last (the self-test script waits for one).
+static PHASE_NOW: Mutex<&str> = Mutex::new("idle");
 
 fn emit_phase(app: &AppHandle, phase: &'static str, text: Option<String>, detail: Option<String>, hands_free: bool) {
     let seq = PHASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    *PHASE_NOW.lock() = phase;
     // Final states get a dismiss from Rust: the overlay's own JS timers can be throttled by
     // macOS while its web view is in the background, which left the pill stuck on screen.
     let linger_ms = match (phase, detail.as_deref()) {
@@ -978,6 +981,53 @@ fn ui_report(page: String, data: serde_json::Value) {
     report(&format!("ui:{page}"), data);
 }
 
+/// MURMUR_SELFTEST_STEPS="press;wait:listening;click:#research;release;wait:researching;click:#skip;idle" drives
+/// the take the way a person would, through the real pill: `click` dispatches a real pointerdown in the
+/// overlay's web view, so the JS -> command -> pipeline path runs. Steps: press, release, stop, sleep:ms,
+/// wait:phase, idle (until the take is over), click:selector, probe:selector (reports what the button
+/// looks like, never any text), procs:text (how many processes have it in their command line).
+fn selftest_steps(app: &AppHandle, c: &Arc<Core>, steps: &str) {
+    let ui = |js: String| {
+        if let Some(w) = app.get_webview_window("overlay") {
+            let _ = w.eval(js);
+        }
+    };
+    // finds the button (it may take a moment to be drawn), acts on it, and says what it saw
+    let on_button = |sel: &str, click: bool| {
+        let sel = serde_json::json!(sel);
+        ui(format!(
+            "(()=>{{let n=0;const go=()=>{{const b=document.querySelector({sel});if(!b&&++n<60)return setTimeout(go,50);\
+             {}__TAURI__.core.invoke('ui_report',{{page:'selftest',data:{{sel:{sel},click:{click},found:!!b,marked:b?.dataset.m??null,pressed:b?.getAttribute('aria-pressed')??null,disabled:b?.disabled??null}}}})}};go()}})()",
+            if click { "if(b){b.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true,button:0,pointerType:'mouse'}));b.dataset.m='1'}" } else { "" }
+        ));
+    };
+    for step in steps.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
+        report("step", serde_json::json!({"step": step}));
+        let waited = |ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !ok() && t.elapsed() < Duration::from_secs(120) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        match cmd {
+            "press" => on_press(app),
+            "release" => on_release(app),
+            "stop" => stop(app),
+            "sleep" => std::thread::sleep(Duration::from_millis(arg.parse().unwrap_or(0))),
+            "wait" => waited(&|| *PHASE_NOW.lock() == arg),
+            "idle" => waited(&|| *c.mode.lock() == Mode::Idle),
+            "click" => on_button(arg, true),
+            "probe" => on_button(arg, false),
+            "procs" => {
+                let n = std::process::Command::new("pgrep").args(["-f", arg]).output().map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().count());
+                report("procs", serde_json::json!({"match": arg, "count": n}));
+            }
+            _ => report("error", serde_json::json!(format!("unknown self-test step {step}"))),
+        }
+    }
+}
+
 fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
     let (samples, rate) = match audio::read_wav(&wav) {
         Ok(x) => x,
@@ -1021,8 +1071,14 @@ fn run_selftest(app: AppHandle, c: Arc<Core>, wav: String) {
     if std::env::var_os("MURMUR_SELFTEST_MIC").is_none() {
         *c.test_audio.lock() = Some((samples, rate));
     }
-    on_press(&app);
-    if std::env::var_os("MURMUR_SELFTEST_TAP").is_some() {
+    let steps = std::env::var("MURMUR_SELFTEST_STEPS").ok();
+    match &steps {
+        Some(steps) => selftest_steps(&app, &c, steps),
+        None => on_press(&app),
+    }
+    if steps.is_some() {
+        // the script above ran the take
+    } else if std::env::var_os("MURMUR_SELFTEST_TAP").is_some() {
         // quick tap → hands-free; Murmur must stop by itself when the clip goes quiet
         std::thread::sleep(Duration::from_millis(120));
         on_release(&app);

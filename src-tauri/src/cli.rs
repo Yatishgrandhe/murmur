@@ -110,6 +110,17 @@ pub fn kill_tree(child: &mut std::process::Child) {
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
+    // On Unix the child leads its own process group (see `command`): kill the group, or whatever a
+    // wrapper (the npm `codex` launcher runs the real program as a child) started would go on after Skip or Stop.
+    // Only while the child hasn't been reaped, so a reused pid is never hit.
+    #[cfg(unix)]
+    if matches!(child.try_wait(), Ok(None)) {
+        extern "C" {
+            fn killpg(pgrp: i32, sig: i32) -> i32;
+        }
+        // SAFETY: plain libc call with a pid that is ours and still running
+        unsafe { killpg(child.id() as i32, 9) };
+    }
     let _ = child.kill();
 }
 
@@ -150,6 +161,8 @@ pub fn command(bin: &Path) -> Command {
     let _ = std::fs::create_dir_all(&dir);
     let dir = if dir.is_dir() { dir } else { std::env::temp_dir() };
     c.env("PATH", path_var()).current_dir(dir);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -266,5 +279,33 @@ pub fn open_terminal(cmd: &str) -> Result<(), String> {
             }
         }
         Err(format!("Run this in a terminal: {cmd}"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    fn alive(pid: &str) -> bool {
+        Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    }
+
+    /// A wrapper that starts the real program as a child (the npm `codex` launcher does): stopping
+    /// the wrapper must stop that too, or the search would carry on after Skip.
+    #[test]
+    fn killing_a_cli_kills_what_it_started() {
+        let mut child = command(Path::new("sh")).args(["-c", "sleep 600 & echo $!; wait"]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut pid = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+        let pid = pid.trim().to_string();
+        assert!(alive(&pid));
+        kill_tree(&mut child);
+        let _ = child.wait();
+        let t = Instant::now();
+        while alive(&pid) && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(&pid), "the wrapper's child is still running");
     }
 }
