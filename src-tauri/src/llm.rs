@@ -680,7 +680,7 @@ pub(crate) fn line_reader(r: impl Read + Send + 'static) -> Receiver<String> {
                 }
             }
             let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
-            if all >= ALL || tx.send(line).is_err() {
+            if tx.send(line).is_err() || all >= ALL {
                 break;
             }
         }

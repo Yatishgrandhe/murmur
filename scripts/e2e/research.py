@@ -28,7 +28,7 @@ PLAIN = "Add a dark mode toggle to the settings screen of my dashboard and keep 
 ASKED = "Okay, the Windows transcription is still slow after the c make change. Research this first. Check how whisper handles compiler flags, then fix the build."
 LEFTOVER = "sleep 31337"   # what the fake search's child process looks like
 PRESS = "press;wait:listening;click:#research;sleep:100;release"   # the tap that turns Research on and goes hands-free
-CHILD_MB = 400
+APP_MB = 600   # the app alone peaks near 450 MB with its speech model; a flood without the cap reached 2-10 GB
 
 # ── what one run produced ──
 
@@ -196,7 +196,7 @@ def s_garbage(r, c):
 
 def s_noisy(r, c):
     d = ok_delivered(r, c)
-    c(r.peak_mb < CHILD_MB, f"the app's memory peaked at {r.peak_mb:.0f} MB")
+    c(r.peak_mb < APP_MB, f"the app's memory peaked at {r.peak_mb:.0f} MB")
     c(d.get("ms", 1e9) < 75_000, f"took {d.get('ms')} ms")
     c(d.get("warning") is not None, f"pill message: {d.get('warning')!r}")
     c(r.leftovers() == [0] and r.left_after_exit == 0, "no process left")
