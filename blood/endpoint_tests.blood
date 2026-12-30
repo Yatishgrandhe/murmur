@@ -1,0 +1,160 @@
+namespace murmur.endpoint
+
+/// 0 = still listening, 1 = finished, 2 = never spoke; and when.
+fn run_with(move e: EndOfSpeech, levels: [(f32, u64)]) -> (u64, f32) {
+    let t: f32 = 0.0
+    for l in levels {
+        for _i in 0..l.1 / 33 {
+            t += 33.0
+            match e.push(l.0, 33.0) {
+                .Finished => return (1, t),
+                .NeverSpoke => return (2, t),
+                .Listening => {}
+            }
+        }
+    }
+    (0, t)
+}
+
+fn run(levels: [(f32, u64)]) -> (u64, f32) { run_with(EndOfSpeech.new(), levels) }
+
+fn ends_after(r: (u64, f32), last: f32, pause: f32) -> bool {
+    r.0 == 1 && r.1 >= last + pause - 100.0 && r.1 < last + pause + 200.0
+}
+
+fn feed(mut e: EndOfSpeech, level: f32, n: u64) -> f32 {
+    for _i in 0..n { let _ = e.push(level, 33.0) }
+    e.quiet_fraction()
+}
+
+test "quiet voice with pauses is not cut off" {
+    assert run([(0.02f32, 400u64), (0.3f32, 1500u64), (0.03f32, 2500u64), (0.26f32, 1200u64), (0.02f32, 2500u64), (0.33f32, 1000u64), (0.02f32, 2500u64)]).0 == 0
+}
+
+test "stops three seconds after the last word" {
+    assert ends_after(run([(0.02f32, 297u64), (0.3f32, 1980u64), (0.02f32, 6000u64)]), 2277.0, 3000.0)
+}
+
+test "a take that never goes quiet ends after ten minutes" {
+    let x: Vec<(f32, u64)> = []
+    for _i in 0..800u64 { x.push((0.3, 792)); x.push((0.02, 198)) }
+    let r = run(x)
+    assert r.0 == 1 && r.1 >= 598000.0 && r.1 < 602000.0
+}
+
+test "a shorter pause setting is honoured" {
+    assert ends_after(run_with(EndOfSpeech.with_pause(1500.0), [(0.02f32, 297u64), (0.3f32, 1188u64), (0.02f32, 4000u64)]), 1485.0, 1500.0)
+}
+
+test "starting loud then talking softer is not cut off" {
+    let x: Vec<(f32, u64)> = [(0.02, 297), (0.65, 2970)]
+    for _i in 0..8u64 { x.push((0.4, 792)); x.push((0.15, 198)) }
+    assert run(x).0 == 0
+    x.push((0.02, 6000))
+    assert run(x).0 == 1
+}
+
+test "a low gain mic registers" {
+    assert ends_after(run([(0.01f32, 297u64), (0.10f32, 1980u64), (0.01f32, 6000u64)]), 2277.0, 3000.0)
+    assert ends_after(run([(0.01f32, 297u64), (0.15f32, 1980u64), (0.01f32, 6000u64)]), 2277.0, 3000.0)
+}
+
+test "observe never fires and hands over to push" {
+    let e = EndOfSpeech.new()
+    for _i in 0..600u64 { e.observe(0.02, 33.0) }
+    assert !e.spoke()
+    assert e.push(0.02, 33.0) is .Listening
+    for _i in 0..60u64 { e.observe(0.4, 33.0) }
+    for _i in 0..30u64 { e.observe(0.02, 33.0) }
+    assert e.spoke()
+    assert ends_after(run_with(move e, [(0.02f32, 6000u64)]), -990.0, 3000.0)
+}
+
+test "assumed speech ends after the pause" {
+    let e = EndOfSpeech.new()
+    e.assume_spoke()
+    assert e.spoke()
+    assert ends_after(run_with(move e, [(0.02f32, 6000u64)]), 0.0, 3000.0)
+    let f = EndOfSpeech.new()
+    f.assume_spoke()
+    assert ends_after(run_with(move f, [(0.02f32, 1980u64), (0.4f32, 990u64), (0.02f32, 6000u64)]), 2970.0, 3000.0)
+}
+
+test "quiet fraction fills during the pause" {
+    let e = EndOfSpeech.new()
+    assert feed(mut e, 0.02, 100) == 0.0
+    assert feed(mut e, 0.4, 40) == 0.0
+    let half = feed(mut e, 0.02, 46)
+    assert half >= 0.4 && half < 0.6
+    assert feed(mut e, 0.4, 10) == 0.0
+    assert feed(mut e, 0.02, 120) == 1.0
+}
+
+test "a fan turning on does not hold the take forever" {
+    let r = run([(0.02f32, 297u64), (0.55f32, 1980u64), (0.02f32, 990u64), (0.3f32, 30000u64)])
+    assert r.0 == 1 && r.1 < 14267.0
+}
+
+test "pause is clamped" {
+    assert EndOfSpeech.with_pause(10.0).pause() == MIN_PAUSE_MS
+    assert EndOfSpeech.with_pause(1000000000.0).pause() == MAX_PAUSE_MS
+    assert EndOfSpeech.with_pause(std.f32.NAN).pause() == PAUSE_MS
+}
+
+test "start chime and stalls are not speech" {
+    let e = EndOfSpeech.new()
+    for _i in 0..5u64 { assert e.push(0.7, 33.0) is .Listening }
+    assert e.push(0.7, 2000.0) is .Listening
+    for _i in 0..200u64 { assert e.push(0.02, 33.0) is .Listening }
+}
+
+test "loud room still works" {
+    assert run([(0.25f32, 500u64), (0.5f32, 1500u64), (0.25f32, 6000u64)]).0 == 1
+}
+
+test "silence gives up" {
+    let r = run([(0.01f32, 20000u64)])
+    assert r.0 == 2 && r.1 >= 15000.0
+}
+
+test "a click is not speech" {
+    assert run([(0.02f32, 300u64), (0.6f32, 99u64), (0.02f32, 6000u64)]).0 == 0
+}
+
+test "noisy room after mic warm up still ends" {
+    assert ends_after(run([(0.0f32, 132u64), (0.22f32, 600u64), (0.55f32, 1500u64), (0.22f32, 9000u64)]), 2211.0, 3000.0)
+}
+
+test "faint talk does not hold the take open" {
+    let x: Vec<(f32, u64)> = [(0.02, 297), (0.7, 1980)]
+    for i in 0..40u64 { x.push((if i % 2 == 0 { 0.24 } else { 0.18 }, 198)) }
+    assert ends_after(run(x), 2277.0, 3000.0)
+}
+
+test "a blip in the pause does not restart the wait" {
+    assert ends_after(run([(0.02f32, 297u64), (0.4f32, 1485u64), (0.02f32, 1485u64), (0.7f32, 33u64), (0.02f32, 6000u64)]), 1782.0, 3000.0)
+}
+
+test "speaking again in the pause keeps listening" {
+    assert ends_after(run([(0.02f32, 297u64), (0.4f32, 1485u64), (0.02f32, 2904u64), (0.4f32, 1485u64), (0.02f32, 6000u64)]), 6171.0, 3000.0)
+}
+
+test "a loud cough first does not lock out a quieter voice" {
+    assert ends_after(run([(0.02f32, 297u64), (0.8f32, 165u64), (0.02f32, 297u64), (0.35f32, 1980u64), (0.02f32, 6000u64)]), 2739.0, 3000.0)
+}
+
+test "long unbroken speech is never gated out" {
+    assert run([(0.02f32, 300u64), (0.5f32, 6000u64), (0.02f32, 2500u64)]).0 == 0
+}
+
+test "rolling min forgets old lows" {
+    let m = RollingMin.new(1000.0)
+    assert m.min().is_none()
+    m.push(0.0, 0.0)
+    m.push(500.0, 0.3)
+    assert (m.min() ?? 9.0) == 0.0
+    m.push(1200.0, 0.4)
+    assert (m.min() ?? 9.0) == 0.3
+    m.push(1300.0, 0.1)
+    assert (m.min() ?? 9.0) == 0.1
+}

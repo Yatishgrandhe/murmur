@@ -1,0 +1,170 @@
+/// Decides when a hands-free take is over. Port of RollingMin and EndOfSpeech in
+/// src-tauri/src/audio.rs.
+namespace murmur.endpoint
+
+/// Minimum of the values seen over the last `window`: the noise floor. One quiet reading only lasts
+/// one window, and the floor follows a room that gets louder within it.
+pub struct RollingMin {
+    window: f32
+    /// (time, value), values increasing from front to back
+    q: std.VecDeque<(f32, f32)>
+}
+
+pub fn RollingMin.new(window: f32) -> RollingMin { RollingMin { window, q: std.VecDeque.new<(f32, f32)>() } }
+
+pub fn RollingMin.push(mut m: RollingMin, t: f32, v: f32) {
+    while m.last_at_least(v) { let _ = m.q.pop_back() }
+    m.q.push_back((t, v))
+    while m.first_older_than(t) { let _ = m.q.pop_front() }
+}
+
+priv fn RollingMin.last_at_least(m: RollingMin, v: f32) -> bool {
+    if m.q.back() is .Some(e) { e.1 >= v } else { false }
+}
+
+priv fn RollingMin.first_older_than(m: RollingMin, t: f32) -> bool {
+    if m.q.front() is .Some(e) { t - e.0 > m.window } else { false }
+}
+
+/// `.None` until something was pushed.
+pub fn RollingMin.min(m: RollingMin) -> Option<f32> {
+    if m.q.front() is .Some(e) { .Some(e.1) } else { .None }
+}
+
+/// Default pause after speech that ends the take, and the range the setting may ask for.
+pub const PAUSE_MS: f32 = 3000.0
+pub const MIN_PAUSE_MS: f32 = 300.0
+pub const MAX_PAUSE_MS: f32 = 5000.0
+/// Speech needed before a pause can end the take.
+const MIN_SPEECH_MS: f32 = 250.0
+/// The start chime plays as the mic opens: not speech.
+const GRACE_MS: f32 = 200.0
+/// Give up if nothing was said at all; longest hands-free take.
+const NO_SPEECH_MS: f32 = 15000.0
+const MAX_MS: f32 = 600000.0
+/// How far above the noise floor speech must be (0.5 = 20 dB).
+const ABOVE_QUIET_FLOOR: f32 = 0.06
+const ABOVE_FLOOR: f32 = 0.12
+/// Sound this far below the user's voice is ignored.
+const BELOW_VOICE: f32 = 0.45
+/// Shortest run of sound that is speech: clicks and knocks are shorter.
+const MIN_RUN_MS: f32 = 100.0
+const FLOOR_WINDOW_MS: f32 = 7000.0
+/// Speech averaged into the voice level before it is used to ignore quieter sounds.
+const VOICE_LEARN_MS: f32 = 800.0
+
+/// A moment is speech when it is above the background noise, not far below the user's own voice
+/// (once known), and part of a run of at least `MIN_RUN_MS`. The take ends `pause_ms` after the
+/// last speech, never while a run of sound is under way.
+pub struct EndOfSpeech {
+    floor: RollingMin
+    /// the mic has delivered sound (the meter reads exactly 0 until its first callback)
+    live: bool = false
+    voice: Option<f32> = .None
+    voice_sum: f32 = 0.0
+    voice_n: u32 = 0
+    run_ms: f32 = 0.0
+    run_sum: f32 = 0.0
+    run_n: u32 = 0
+    run_confirmed: bool = false
+    speech_ms: f32 = 0.0
+    last_speech_ms: f32 = 0.0
+    t_ms: f32 = 0.0
+    /// time spent in `push`: the only time that counts toward giving up on silence
+    push_ms: f32 = 0.0
+    heard: bool = false
+    pause_ms: f32
+    fired: bool = false
+}
+
+pub enum Verdict { Listening, Finished, NeverSpoke }
+
+pub fn EndOfSpeech.new() -> EndOfSpeech { EndOfSpeech.with_pause(PAUSE_MS) }
+
+pub fn EndOfSpeech.with_pause(ms: f32) -> EndOfSpeech {
+    let pause_ms: f32 = if std.f32.is_finite(ms) { std.f32.clamp(ms, MIN_PAUSE_MS, MAX_PAUSE_MS) } else { PAUSE_MS }
+    EndOfSpeech { floor: RollingMin.new(FLOOR_WINDOW_MS), pause_ms }
+}
+
+pub fn EndOfSpeech.pause(e: EndOfSpeech) -> f32 { e.pause_ms }
+
+pub fn EndOfSpeech.spoke(e: EndOfSpeech) -> bool { e.heard || e.speech_ms >= MIN_SPEECH_MS }
+
+/// The user was already heard (a wake command): the quiet pause alone may end the take.
+pub fn EndOfSpeech.assume_spoke(mut e: EndOfSpeech) {
+    e.heard = true
+    e.last_speech_ms = e.t_ms
+}
+
+/// How much of the ending pause has gone by, for the ring on the pill.
+pub fn EndOfSpeech.quiet_fraction(e: EndOfSpeech) -> f32 {
+    if !e.spoke() { return 0.0 }
+    std.f32.clamp((e.t_ms - e.last_speech_ms) / e.pause_ms, 0.0, 1.0)
+}
+
+priv fn EndOfSpeech.gate(e: EndOfSpeech) -> f32 {
+    let floor: f32 = e.floor.min() ?? 0.0
+    let gate: f32 = floor + std.f32.min(ABOVE_QUIET_FLOOR + floor * 0.4, ABOVE_FLOOR)
+    if e.voice is .Some(v) {
+        if e.speech_ms >= VOICE_LEARN_MS { return std.f32.max(gate, v - BELOW_VOICE) }
+    }
+    gate
+}
+
+priv fn EndOfSpeech.learn_voice(mut e: EndOfSpeech, level: f32) {
+    e.voice_sum += level
+    e.voice_n += 1
+    let next: f32 = e.voice_sum / e.voice_n.to_f32()
+    if e.voice is .Some(v) {
+        if e.speech_ms >= VOICE_LEARN_MS { next = v + (level - v) * 0.05 }
+    }
+    e.voice = .Some(next)
+}
+
+/// One loudness sample (0 to 1) taken `dt` ms after the last, without ending the take.
+pub fn EndOfSpeech.observe(mut e: EndOfSpeech, level: f32, dt: f32) {
+    // a stalled callback must not count as a long stretch of speech or silence
+    let step = std.f32.clamp(dt, 0.0, 100.0)
+    e.t_ms += step
+    if level > 0.0 { e.live = true }
+    if e.live { e.floor.push(e.t_ms, level) }
+    if e.live && level > e.gate() && e.t_ms > GRACE_MS {
+        e.run_ms += step
+        e.run_sum += level
+        e.run_n += 1
+        if e.run_confirmed {
+            e.speech_ms += step
+            e.learn_voice(level)
+            e.last_speech_ms = e.t_ms
+        } else if e.run_ms >= MIN_RUN_MS {
+            e.run_confirmed = true
+            e.speech_ms += e.run_ms
+            let mean: f32 = e.run_sum / e.run_n.to_f32()
+            for _i in 0..e.run_n { e.learn_voice(mean) }
+            e.last_speech_ms = e.t_ms
+        }
+    } else {
+        e.run_ms = 0.0
+        e.run_sum = 0.0
+        e.run_n = 0
+        e.run_confirmed = false
+    }
+}
+
+/// `observe`, then decide. Reports an ending once.
+pub fn EndOfSpeech.push(mut e: EndOfSpeech, level: f32, dt: f32) -> Verdict {
+    if e.fired { return .Listening }
+    e.observe(level, dt)
+    e.push_ms += std.f32.clamp(dt, 0.0, 100.0)
+    let spoke = e.spoke()
+    let quiet = e.run_ms == 0.0
+    if spoke && (e.t_ms >= MAX_MS || (quiet && e.t_ms - e.last_speech_ms >= e.pause_ms)) {
+        e.fired = true
+        return .Finished
+    }
+    if !spoke && quiet && e.push_ms >= NO_SPEECH_MS {
+        e.fired = true
+        return .NeverSpoke
+    }
+    .Listening
+}

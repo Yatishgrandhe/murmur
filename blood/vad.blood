@@ -1,0 +1,181 @@
+/// Speech helpers: an energy VAD that trims silence, 16 kHz WAV encoding, and a filter for phrases
+/// speech models invent from silence. Port of src-tauri/src/vad.rs.
+namespace murmur.vad
+
+pub const RATE: u64 = 16000
+const FRAME: u64 = 320 // 20 ms
+
+/// The samples to transcribe and how much of them is voiced.
+pub struct Trimmed {
+    pub audio: Vec<f32>
+    pub voiced_ms: u64
+}
+
+/// Second-order IIR section (RBJ cookbook).
+@derive(Copy)
+struct Biquad {
+    b0: f32
+    b1: f32
+    b2: f32
+    a1: f32
+    a2: f32
+    z1: f32 = 0.0
+    z2: f32 = 0.0
+}
+
+priv fn Biquad.new(high_pass: bool, freq: f32) -> Biquad {
+    let w: f32 = std.f32.TAU * freq / RATE.to_f32()
+    let sin = std.f32.sin(w)
+    let cos = std.f32.cos(w)
+    let alpha: f32 = sin / (2.0 * std.f32.sqrt(0.5))
+    let a0: f32 = 1.0 + alpha
+    let mid: f32 = if high_pass { -(1.0 + cos) } else { 1.0 - cos }
+    let side: f32 = if high_pass { (1.0 + cos) / 2.0 } else { (1.0 - cos) / 2.0 }
+    Biquad { b0: side / a0, b1: mid / a0, b2: side / a0, a1: -2.0 * cos / a0, a2: (1.0 - alpha) / a0 }
+}
+
+priv fn Biquad.run(mut q: Biquad, x: f32) -> f32 {
+    let y: f32 = q.b0 * x + q.z1
+    q.z1 = q.b1 * x - q.a1 * y + q.z2
+    q.z2 = q.b2 * x - q.a2 * y
+    y
+}
+
+/// The speech band (200 Hz to 4 kHz): fans, rumble, mains hum and hiss mostly fall outside it.
+pub fn speech_band(x: [f32]) -> Vec<f32> {
+    let hp = Biquad.new(true, 200.0)
+    let hp2 = Biquad.new(true, 200.0)
+    let lp = Biquad.new(false, 4000.0)
+    let out = Vec.with_capacity<f32>(x.len())
+    for v in x {
+        let a = hp.run(v)
+        let b = hp2.run(a)
+        out.push(lp.run(b))
+    }
+    out
+}
+
+fn db(v: f32) -> f32 { 20.0 * std.f32.log10(std.f32.max(v, 0.000001)) }
+
+/// Mean square of each 20 ms frame; the last one may be short.
+fn frame_power(x: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(x.len() / FRAME + 1)
+    let at: u64 = 0
+    while at < x.len() {
+        let end = std.num.min(at + FRAME, x.len())
+        let sum: f32 = 0.0
+        for i in at..end { sum += x[i] * x[i] }
+        out.push(sum / (end - at).to_f32())
+        at = end
+    }
+    out
+}
+
+/// Per-frame speech decision on speech-band energy. The threshold comes from the clip's own
+/// contrast (quietest 10% against loudest 5%); gaps under 100 ms are bridged.
+fn voiced_frames(x: [f32]) -> Vec<bool> {
+    let voiced: Vec<bool> = []
+    let frames: Vec<f32> = []
+    for p in frame_power(speech_band(x)) { frames.push(db(std.f32.sqrt(p))) }
+    if frames.is_empty() { return voiced }
+    let sorted = frames.clone()
+    sorted.sort_by { (a: f32, b: f32) -> Ordering => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let n = sorted.len()
+    let floor = std.f32.max(sorted[n / 10], db(0.0001))
+    let peak = sorted[std.num.min(n * 95 / 100, n - 1)]
+    let margin = std.f32.clamp(0.4 * (peak - floor), 3.0, 9.5)
+    let thresh = std.f32.max(floor + margin, db(0.003))
+    for e in frames { voiced.push(e > thresh) }
+    let last: Option<u64> = .None
+    for i in 0..n {
+        if voiced[i] {
+            if last is .Some(l) {
+                if i - l > 1 && i - l <= 5 {
+                    for j in l + 1..i { voiced[j] = true }
+                }
+            }
+            last = .Some(i)
+        }
+    }
+    voiced
+}
+
+/// Keeps 300 ms around speech; `.None` when there is less than about 150 ms of speech in total.
+pub fn trim_silence(x: [f32]) -> Option<Trimmed> {
+    let voiced = voiced_frames(x)
+    let count: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 0..voiced.len() {
+        if voiced[i] {
+            if count == 0 { first = i }
+            last = i
+            count += 1
+        }
+    }
+    if count < 8 { return .None }
+    let pad: u64 = 15
+    let start = if first > pad { (first - pad) * FRAME } else { 0 }
+    let end = std.num.min((last + 1 + pad) * FRAME, x.len())
+    .Some(Trimmed { audio: x[start..end].to_vec(), voiced_ms: count * 20 })
+}
+
+pub fn voiced_ms(x: [f32]) -> u64 {
+    let n: u64 = 0
+    for v in voiced_frames(x) { if v { n += 20 } }
+    n
+}
+
+/// Where to cut a long take so no piece is over `max` samples: each cut is in the middle of the
+/// quietest 400 ms of the last part of its piece. Returns (start, end) pairs that cover all of `x`.
+pub fn split_long(x: [f32], max: u64) -> Vec<(u64, u64)> {
+    let quiet: u64 = 20
+    let most = std.num.max(max, quiet * FRAME * 4)
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    if x.len() > most {
+        let power = frame_power(speech_band(x))
+        while x.len() - start > most {
+            let lo = (start + most * 6 / 10) / FRAME
+            let hi = (start + most) / FRAME
+            let best = hi - quiet
+            let least: f32 = std.f32.INFINITY
+            for i in lo..=hi - quiet {
+                let sum: f32 = 0.0
+                for j in i..i + quiet { sum += power[j] }
+                if sum < least { least = sum; best = i }
+            }
+            let cut = (best + quiet / 2) * FRAME
+            out.push((start, cut))
+            start = cut
+        }
+    }
+    out.push((start, x.len()))
+    out
+}
+
+/// 16 kHz mono 16-bit PCM WAV, normalized so quiet microphones still give a clear signal.
+pub fn wav_bytes(audio: [f32]) -> Vec<u8> {
+    let peak: f32 = 0.0
+    for v in audio { peak = std.f32.max(peak, std.f32.abs(v)) }
+    let gain: f32 = if peak > 0.0 { std.f32.clamp(0.8 / peak, 1.0, 20.0) } else { 1.0 }
+    let data = (audio.len() * 2).to_u32()
+    let b = Vec.with_capacity<u8>(44 + audio.len() * 2)
+    b.push_str("RIFF")
+    b.push_u32_le(36 + data)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(16000)
+    b.push_u32_le(32000)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data)
+    for v in audio {
+        let s = (std.f32.clamp(v * gain, -1.0, 1.0) * 32767.0).to_i32()
+        b.push_u16_le(s.to_u16())
+    }
+    b
+}

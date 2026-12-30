@@ -1,0 +1,95 @@
+namespace murmur.vad
+
+fn tone(ms: u64, amp: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..RATE * ms / 1000 { out.push(amp * std.f32.sin(i.to_f32() * 0.07)) }
+    out
+}
+
+@overflow(wrap)
+fn noise(n: u64, amp: f32, seed: u32) -> Vec<f32> {
+    let x: u32 = seed
+    let out: Vec<f32> = []
+    for _i in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push((x.to_f32() / std.u32.MAX.to_f32() * 2.0 - 1.0) * amp)
+    }
+    out
+}
+
+fn voice(ms: u64, amp: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..RATE * ms / 1000 {
+        let t: f32 = i.to_f32() / RATE.to_f32()
+        let env: f32 = 0.6 + 0.4 * std.f32.sin(t * 4.0 * std.f32.TAU)
+        let sum: f32 = 0.0
+        for h in 1..8u64 { sum += std.f32.sin(t * 150.0 * h.to_f32() * std.f32.TAU) / h.to_f32() }
+        out.push(env * amp * sum)
+    }
+    out
+}
+
+fn mix(mut x: Vec<f32>, at: u64, y: [f32]) { for i in 0..y.len() { x[at + i] = x[at + i] + y[i] } }
+
+test "silence is skipped" {
+    assert trim_silence(Vec.filled<f32>(RATE * 2, 0.0)).is_none()
+    assert trim_silence(tone(2000, 0.001)).is_none()
+}
+
+test "trims around speech" {
+    let x = Vec.filled<f32>(RATE, 0.0005)
+    x.append_copy(tone(1000, 0.3))
+    x.append_copy(Vec.filled<f32>(RATE, 0.0005))
+    let .Some(t) = trim_silence(x) else { assert false; return }
+    assert t.voiced_ms >= 900 && t.voiced_ms <= 1020
+    assert t.audio.len() <= RATE * 17 / 10 && t.audio.len() >= RATE * 15 / 10
+}
+
+test "finds speech in white noise at low snr" {
+    let x = noise(RATE * 3, 0.1, 9)
+    mix(mut x, RATE, voice(1000, 0.1))
+    let .Some(t) = trim_silence(x) else { assert false; return }
+    assert t.voiced_ms >= 300 && t.voiced_ms <= 1400
+}
+
+test "rumble is not speech" {
+    let x = noise(RATE * 3, 0.002, 3)
+    for i in 0..x.len() { x[i] = x[i] + 0.3 * std.f32.sin(i.to_f32() / RATE.to_f32() * 50.0 * std.f32.TAU) }
+    assert trim_silence(x).is_none()
+    mix(mut x, RATE, voice(1000, 0.08))
+    assert trim_silence(x).is_some()
+}
+
+test "steady noise alone is nothing" { assert trim_silence(noise(RATE * 3, 0.05, 5)).is_none() }
+
+test "long takes split at pauses" {
+    let x: Vec<f32> = []
+    for _i in 0..4u64 {
+        x.append_copy(voice(8000, 0.2))
+        x.append_copy(Vec.filled<f32>(RATE, 0.0))
+    }
+    let parts = split_long(x, RATE * 20)
+    assert parts.len() > 1
+    let at: u64 = 0
+    for p in parts {
+        assert p.0 == at && p.1 - p.0 <= RATE * 20
+        at = p.1
+        if at < x.len() { assert x[at] == 0.0 }
+    }
+    assert at == x.len()
+    assert split_long(x[..RATE * 5], RATE * 20).len() == 1
+}
+
+test "wav header" {
+    let b = wav_bytes([0.0f32, 0.5, -0.5])
+    assert b.len() == 50
+    assert b[0] == 'R' && b[24] == 128 && b[25] == 62 && b[26] == 0
+}
+
+test "empty audio never traps" {
+    let none: Vec<f32> = []
+    assert trim_silence(none).is_none() && voiced_ms(none) == 0
+    assert split_long(none, 0).len() == 1 && wav_bytes(none).len() == 44
+}

@@ -1,0 +1,7 @@
+/// Murmur's core, ported from src-tauri/src. No host access unless a capability is listed here.
+Package {
+    name: "murmur"
+    version: "0.9.0"
+    toolchain: "0.0.27"
+    caps: []
+}
