@@ -176,6 +176,8 @@ it. With no AI connected, Murmur still works and pastes the raw transcript.
 | Say "Hey Murmur" (wake word on) | Starts a hands-free dictation, like the tap. On a Mac you can say it all at once: "Hey Murmur, tell John I'm running late"; on Windows, wait for the pill first. Either way it keeps listening until 3 s of quiet (or your chosen pause), the stop button or the shortcut |
 | Say "no questions" in Prompt Mode | The prompt tells the assistant to proceed on stated assumptions instead of asking you questions (or turn off **Prompts may ask clarifying questions**). Talking *about* questions ("if I say no questions…") doesn't count |
 | Click **Research** on the pill, or say "research this first" (Prompt Mode) | Searches the web and adds findings with sources under the prompt |
+| Say a **snippet's** phrase ("my address") | Pastes the text you saved for it, exactly, without any AI |
+| End with "Send it." (off by default) | Presses Return after pasting, in chat apps and AI assistants only |
 | Say "new paragraph", "new line", "comma", "question mark"… | Formatting, typed for you |
 
 **Wake word.** Setup offers it on first run (off unless you turn it on), and it's under **Shortcut → Wake word**
@@ -211,8 +213,12 @@ A floating pill at the bottom of the screen shows live waves while you talk, the
 Murmur lives in the menu bar (or the Windows system tray). From there you can open settings, start dictation, or quit.
 
 **Writing styles:** Clean (minimal edits), Polished (professional), Casual, Email, or Custom (describe your own).
+**Write in:** speak one language and have the text come out in another (14 languages; your AI translates).
+**Snippets:** phrases that paste a saved text. Said inside a longer sentence, a phrase is just words. They are kept in Murmur's
+settings file, readable only by your user account, so don't put passwords in them.
 **Dictionary:** add names and jargon ("Kubernetes", "Priya") so they're always spelled right.
-**History:** every dictation is kept locally with the raw transcript next to the rewrite.
+**History:** every dictation is kept locally with the raw transcript next to the rewrite, and can be searched. **Copy Last Dictation** in the
+menu bar puts the latest one back on the clipboard.
 
 **If something goes wrong after you spoke:** your words are not thrown away. If the microphone drops out mid-take (unplugged,
 AirPods out of range, the Mac slept), what it heard before that is transcribed and the pill says so. If the text can't be
@@ -308,6 +314,7 @@ src-tauri/src/
   stt.rs       picks the speech engine; OS recognition: Apple Speech (macOS), Windows.Media.SpeechRecognition (Windows)
   apps.rs      frontmost app (NSWorkspace / foreground window exe) → writing context → style
   selection.rs selected text for voice editing: macOS Accessibility (AXSelectedText), Windows UI Automation
+  snippets.rs  saved texts pasted by phrase, and "send it"
   updater.rs   background update check/download (tauri-plugin-updater), install on restart or quit
   local_stt.rs bundled Whisper small.en via whisper.cpp: loaded at launch, length-sized encoder context, freed at exit
   vad.rs       energy VAD (silence trim / "nothing said"), WAV encoding, phantom-phrase filter
