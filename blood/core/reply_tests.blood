@@ -1,0 +1,50 @@
+namespace murmur.reply
+
+test "stream json" {
+    std.test.assert_eq("ok", parse_stream_result("{\"type\":\"system\"}\n{\"type\":\"result\",\"is_error\":false,\"result\":\"Hi there.\"}\n")?, "Hi there.")
+    let bad = try { parse_stream_result("{\"type\":\"result\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\"}")? } catch { Failed { message } => message.clone() }
+    assert bad.contains("Sign in")
+    std.test.assert_eq("junk", parse_stream_result("garbage")?, "")
+}
+
+test "early answers" {
+    std.test.assert_eq("0", early_answer("{\"type\":\"assistant\",\"message\":{\"model\":\"claude-haiku\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",\"text\":\"Hello.\"}]}}") ?? "none", "Hello.")
+    std.test.assert_eq("1", early_answer("{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\",\"content\":[{\"type\":\"text\",\"text\":\"Not logged in\"}]}}") ?? "none", "none")
+    std.test.assert_eq("2", early_answer("{\"type\":\"result\",\"is_error\":false,\"result\":\"Hi there.\"}") ?? "none", "Hi there.")
+    std.test.assert_eq("3", early_answer("{\"type\":\"result\",\"is_error\":true,\"result\":\"Not logged in\"}") ?? "none", "none")
+    std.test.assert_eq("4", early_answer("{\"type\":\"result\",\"is_error\":false,\"result\":\"  \"}") ?? "none", "none")
+    std.test.assert_eq("5", early_answer("{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"See you at noon.\"}}") ?? "none", "See you at noon.")
+    std.test.assert_eq("6", early_answer("[1,2]") ?? "none", "none")
+    std.test.assert_eq("7", early_answer("{\"type\":7}") ?? "none", "none")
+    std.test.assert_eq("tail", excerpt("a\n  b c", 3), "b c")
+    std.test.assert_eq("short", excerpt("short", 300), "short")
+}
+
+test "api replies report truncation" {
+    let a = anthropic("{\"stop_reason\":\"max_tokens\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\"},{\"type\":\"text\",\"text\":\"Part one\"},{\"type\":\"text\",\"text\":\", part two\"}]}")?
+    std.test.assert_eq("joined", a.text, "Part one, part two")
+    assert a.truncated
+    assert !anthropic("{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"All of it.\"}]}")?.truncated
+    assert (try anthropic("{\"stop_reason\":\"refusal\",\"content\":[]}")).is_err()
+    let o = openai("{\"choices\":[{\"finish_reason\":\"length\",\"message\":{\"content\":\"Half\"}}]}")?
+    assert o.text == "Half" && o.truncated
+    assert !openai("{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Whole\"}}]}")?.truncated
+    assert openai("{}")?.text.is_empty() && (try openai("oops")).is_err()
+}
+
+/// Cut off once, then done.
+priv layer Once: Api {
+    fn ask(messages: [Message]) -> Reply fails { Failed } {
+        if messages.len() == 1 { return Reply { text: "1. Add the", truncated: true } }
+        if messages.len() != 3 || messages[1].content != "1. Add the" { fail Failed { message: "the partial reply wasn't sent back" } }
+        Reply { text: " mode table.", truncated: false }
+    }
+}
+priv layer Stuck: Api {
+    fn ask(_messages: [Message]) -> Reply fails { Failed } { Reply { text: "x", truncated: true } }
+}
+
+test "cut off replies continue until done" {
+    provide { Once } { std.test.assert_eq("joined", until_done("u")?, "1. Add the mode table.") }
+    provide { Stuck } { assert until_done("u")?.len() == murmur.rewrite.MAX_CONTINUATIONS + 1 }
+}

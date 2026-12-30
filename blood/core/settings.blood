@@ -2,6 +2,46 @@
 /// installed Murmur keep loading. Port of src-tauri/src/settings.rs.
 namespace murmur.settings
 
+pub const SETTINGS_REV: u32 = 1
+/// Longest wake phrase, in words (the settings page says 1 to 4).
+pub const WAKE_MAX_WORDS: u64 = 4
+pub const END_PAUSE_MIN: u32 = 300
+pub const END_PAUSE_MAX: u32 = 5000
+
+/// Every field has a default, so an older file without it still loads. See settings.rs for what
+/// each one does.
+@derive(std.Json)
+pub struct Settings {
+    pub shortcut: str = default_shortcut()
+    pub provider: str = "claude"
+    pub style: str = "clean"
+    pub custom_prompt: str = ""
+    pub model: str = "base.en"
+    pub language: str = "en"
+    pub claude_model: str = "haiku"
+    pub codex_model: str = ""
+    pub anthropic_model: str = "claude-haiku-5-5"
+    pub openai_model: str = "gpt-5-mini"
+    pub voice: str = "local"
+    pub app_styles: bool = true
+    pub voice_edit: bool = true
+    pub context_styles: std.Map<str, str> = std.Map.new()
+    pub auto_update: bool = true
+    pub dictionary: Vec<str> = []
+    pub restore_clipboard: bool = false
+    pub sounds: bool = true
+    pub onboarded: bool = false
+    pub last_version: str = ""
+    pub wake_word: bool = false
+    pub wake_phrase: str = "Hey Murmur"
+    pub end_pause_ms: u32 = 3000
+    pub prompt_questions: bool = true
+    pub link_context: bool = true
+    pub research: str = "button"
+    /// A file written before this field existed must read as 0, so `defaults` sets it instead.
+    pub settings_rev: u32 = 0
+}
+
 @derive(std.Json)
 pub struct HistoryItem {
     pub ts: u64
@@ -14,4 +54,77 @@ pub struct HistoryItem {
     pub style: str = ""
     pub linked: u64 = 0
     pub findings: Vec<str> = []
+}
+
+pub fn default_shortcut() -> str {
+    if std.os.target() is .MacOs { "Alt+Space" } else { "Ctrl+Shift+Space" }
+}
+
+pub fn defaults() -> Settings { Settings { settings_rev: SETTINGS_REV } }
+
+pub fn is_provider(s: str) -> bool { match s { "claude" | "codex" | "anthropic" | "openai" | "off" => true, _ => false } }
+pub fn is_style(s: str) -> bool { match s { "clean" | "polished" | "casual" | "email" | "prompt" | "custom" => true, _ => false } }
+pub fn is_voice(s: str) -> bool { match s { "local" | "chatgpt" | "system" => true, _ => false } }
+pub fn is_research(s: str) -> bool { match s { "button" | "auto" | "off" => true, _ => false } }
+
+/// Whitespace collapsed, at most `WAKE_MAX_WORDS` words, the default when nothing usable is left.
+pub fn normalize_wake_phrase(p: str) -> str {
+    let words = murmur.text.words(p)
+    words.truncate(WAKE_MAX_WORDS)
+    let phrase = std.text.join(words, " ")
+    if murmur.text.has_alphanumeric(phrase) { phrase } else { "Hey Murmur" }
+}
+
+priv fn or_default(v: str, dflt: str) -> str {
+    let t = murmur.text.trim(v)
+    if t.is_empty() { dflt.clone() } else { t }
+}
+
+/// One-time changes to a file from an older version. Call once on load, before `normalized`.
+pub fn migrated(move s: Settings) -> Settings {
+    // rev 1: the old default pauses (1 and 1.5 s) cut people off; other values were chosen
+    if s.settings_rev < 1 && (s.end_pause_ms == 1000 || s.end_pause_ms == 1500) { s.end_pause_ms = 3000 }
+    s.settings_rev = SETTINGS_REV
+    s
+}
+
+/// Cleans settings before they are saved and used: unknown choices fall back to the default.
+pub fn normalized(move s: Settings) -> Settings {
+    let d = defaults()
+    s.shortcut = or_default(s.shortcut, d.shortcut)
+    s.provider = murmur.text.trim(s.provider)
+    if !is_provider(s.provider) { s.provider = d.provider.clone() }
+    s.style = murmur.text.trim(s.style)
+    if !is_style(s.style) { s.style = d.style.clone() }
+    s.voice = murmur.text.trim(s.voice)
+    if !is_voice(s.voice) { s.voice = d.voice.clone() }
+    s.research = murmur.text.trim(s.research)
+    if !is_research(s.research) { s.research = d.research.clone() }
+    s.language = or_default(s.language, "auto")
+    s.claude_model = or_default(s.claude_model, d.claude_model)
+    s.codex_model = murmur.text.trim(s.codex_model)
+    s.anthropic_model = or_default(s.anthropic_model, d.anthropic_model)
+    s.openai_model = or_default(s.openai_model, d.openai_model)
+    let seen: std.Set<str> = std.Set.new()
+    let kept: Vec<str> = []
+    for w in s.dictionary {
+        let t = murmur.text.trim(w)
+        if !t.is_empty() && seen.insert(t.clone()) { kept.push(t) }
+    }
+    s.dictionary = kept
+    let styles: std.Map<str, str> = std.Map.new()
+    for k in s.context_styles.keys() {
+        let v = s.context_styles.lookup_str(k) ?? ""
+        if v == "main" || is_style(v) { let _ = styles.insert(k.clone(), v) }
+    }
+    s.context_styles = styles
+    s.wake_phrase = normalize_wake_phrase(s.wake_phrase)
+    s.end_pause_ms = std.num.min(std.num.max(s.end_pause_ms, END_PAUSE_MIN), END_PAUSE_MAX)
+    s.settings_rev = SETTINGS_REV
+    s
+}
+
+/// Settings as the app uses them, from a file's text.
+pub fn parse(json: str) -> Settings fails { std.json.Bad } {
+    normalized(migrated(std.json.decode<Settings>(json)?))
 }
