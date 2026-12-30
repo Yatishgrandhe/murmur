@@ -1,0 +1,46 @@
+/// Unicode-aware text helpers shared by the other modules.
+namespace murmur.text
+
+/// The words of `s`, split at any Unicode whitespace.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            if start is .Some(a) { out.push(s[a..at].clone()) }
+            start = .None
+        } else if start.is_none() {
+            start = .Some(at)
+        }
+        at += d.len
+    }
+    if start is .Some(a) { out.push(s[a..s.len()].clone()) }
+    out
+}
+
+/// `s` with every run of whitespace as one space and none at the ends.
+pub fn squash(s: str) -> str { std.text.join(words(s), " ") }
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// The first `n` characters of `s`.
+pub fn first_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let left = n
+    while at < s.len() && left > 0 {
+        at += std.text.decode_char(s, at).len
+        left -= 1
+    }
+    s[0..at].clone()
+}
+
+pub fn has_alphanumeric(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}

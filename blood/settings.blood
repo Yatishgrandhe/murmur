@@ -1,0 +1,17 @@
+/// Settings and dictation history. The JSON is the same as the Rust version's, so files from an
+/// installed Murmur keep loading. Port of src-tauri/src/settings.rs.
+namespace murmur.settings
+
+@derive(std.Json)
+pub struct HistoryItem {
+    pub ts: u64
+    pub raw: str
+    pub text: str
+    pub provider: str
+    pub seconds: f32
+    pub ms: u64
+    pub app: str = ""
+    pub style: str = ""
+    pub linked: u64 = 0
+    pub findings: Vec<str> = []
+}

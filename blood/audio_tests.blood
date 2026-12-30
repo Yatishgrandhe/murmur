@@ -1,0 +1,52 @@
+namespace murmur.audio
+
+fn sine(n: u64, step: f32, amp: f32) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for i in 0..n { x.push(amp * std.f32.sin(i.to_f32() * step)) }
+    x
+}
+
+test "a microphone that stops is noticed but a slow one is not" {
+    assert !dropped_out(true, 2000) && dropped_out(true, 4000)
+    assert !dropped_out(false, 4000) && dropped_out(false, 11000)
+}
+
+test "resample lengths" {
+    let x = resample_to_16k(Vec.filled<f32>(48000, 0.5), 48000)
+    assert x.len() == 16000 && std.f32.abs(x[100] - 0.5) < 0.000001
+    assert resample_to_16k(Vec.filled<f32>(44100, 0.5), 44100).len() == 16000
+    assert resample_to_16k(Vec.filled<f32>(16000, 0.5), 16000).len() == 16000
+}
+
+test "resample keeps low tone" {
+    let y = resample_to_16k(sine(44100, 200.0 * std.f32.TAU / 44100.0, 1.0), 44100)
+    let peak: f32 = 0.0
+    for v in y.view_of()[1000..] { peak = std.f32.max(peak, std.f32.abs(v)) }
+    assert peak > 0.9 && peak < 1.01
+}
+
+test "speech gate" {
+    assert !has_speech(Vec.filled<f32>(32000, 0.0)) && !has_speech(Vec.filled<f32>(1000, 0.3))
+    assert has_speech(sine(32000, 0.05, 0.1))
+    let words = sine(32000, 0.05, 0.006)
+    assert !has_speech(words)
+    for i in 0..words.len() { if i / 4000 % 2 == 1 { words[i] = 0.0 } }
+    assert has_speech(words)
+}
+
+test "wav round trip" {
+    let x = sine(1600, 0.025, 0.8)
+    let w = read_wav(murmur.vad.wav_bytes(x))?
+    assert w.rate == 16000 && w.samples.len() == x.len()
+    for i in 0..x.len() { assert std.f32.abs(w.samples[i] - x[i]) < 0.001 }
+}
+
+test "a damaged wav is an error or shorter, never a trap" (seed: u64, mut random: std.Tape) {
+    let good = murmur.vad.wav_bytes(sine(64, 0.1, 0.5))
+    let bad = good.view_of()[0..random.pick(good.len() + 1)].to_vec()
+    for _i in 0..random.pick(8) {
+        if bad.len() > 0 { let at = random.pick(bad.len()); bad[at] = random.pick(256).to_u8() }
+    }
+    let r = try read_wav(bad)
+    if r is .Ok(w) { assert w.samples.len() <= bad.len() }
+}

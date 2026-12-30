@@ -1,0 +1,164 @@
+/// Context linking for Prompt Mode: finds earlier prompts about the same problem in History. Runs on
+/// this computer and stores nothing of its own. Only prompts written with the AI in use now are
+/// linked, so no words go to a company that hasn't had them. Port of src-tauri/src/memory.rs.
+namespace murmur.memory
+
+const MAX_LINKS: u64 = 3
+const DAY_MS: u64 = 86400000
+
+/// Words that say nothing about which problem it is.
+const COMMON: str = "a about above actually add after again all also always am an and another any anything app are as ask at back be because been before being best better both but by call can change check come could create did different do does doing done don down each else even every everything fast feature few find first fix for from get getting give go going gonna good got had has have having he help her here him his how i if in into is issue it its just keep kind know last let like little look lot make making many maybe me mean might more most much must my need never new next nice no not now of off ok okay on one only or other our out over part people please possible previous probably problem project prompt put question quick quickly really right run said same say see set she should show since so some someone something sort start still stuff such sure take task tell than thank thanks that the their them then there these they thing things think this those through time to today too try trying two uh um under up us use used user using very want wanted was way we well went were what when where whether which while who why will with without work working works would write yeah yes yet you your work great simple update version able around code file page test tests build user users"
+
+pub fn common_words() -> Set<str> {
+    let s = Set.new<str>()
+    for w in std.text.split_whitespace(COMMON) { let _ = s.insert(w.clone()) }
+    s
+}
+
+/// The words that identify a problem: lower case, `common` ones dropped, endings folded.
+pub fn keywords(text: str, common: Set<str>) -> Set<str> {
+    let out = Set.new<str>()
+    let lower = std.text.lower(text)
+    let word = ""
+    for c in lower.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut word, c) } else {
+            add_keyword(mut out, word, common)
+            word.clear()
+        }
+    }
+    add_keyword(mut out, word, common)
+    out
+}
+
+fn add_keyword(mut out: Set<str>, w: str, common: Set<str>) {
+    if murmur.text.char_count(w) <= 2 || common.contains(w) { return }
+    let digits = true
+    for c in w.chars() { let u: u32 = c; if u < '0' || u > '9' { digits = false } }
+    if digits { return }
+    let s = stem(w)
+    if !common.contains(s) { let _ = out.insert(move s) }
+}
+
+fn trim_e(w: str) -> str {
+    let n = w.len()
+    while n > 0 && w.byte(n - 1) == 'e' { n -= 1 }
+    w[0..n].clone()
+}
+
+fn stem(w: str) -> str {
+    for end in ["ing", "ed", "es", "s"] {
+        if w.ends_with(end) {
+            let base = w[0..w.len() - end.len()].clone()
+            if murmur.text.char_count(base) >= 4 { return trim_e(base) }
+        }
+    }
+    if murmur.text.char_count(w) > 4 { trim_e(w) } else { w.clone() }
+}
+
+/// Any of these phrases is in the text, as whole words.
+pub fn says(text: str, phrases: [str]) -> bool {
+    let t = " "
+    for c in std.text.lower(text).chars() {
+        let u: u32 = c
+        if u == 0x2019 || u == '\'' { t.push("'") } else if std.text.is_alphanumeric(c) { std.text.push_char(mut t, c) } else { t.push(" ") }
+    }
+    let line = " ${murmur.text.squash(t)} "
+    for p in phrases { if line.contains(" $p ") { return true } }
+    false
+}
+
+fn refers_back(raw: str) -> bool {
+    says(raw, ["last prompt", "previous prompt", "last problem", "previous problem", "previous problems", "same problem", "same issue", "same bug", "same error", "as before", "like before", "earlier prompt", "what i asked", "i asked earlier", "i asked before", "i said earlier", "i mentioned", "i told you", "continue from", "continue with that", "follow up on", "still doesn't work", "still not working", "still broken"])
+}
+
+fn starts_fresh(raw: str) -> bool {
+    says(raw, ["ignore earlier", "ignore previous prompts", "ignore my earlier prompts", "forget earlier", "forget the earlier", "start fresh", "unrelated to before", "without earlier context", "no earlier context"])
+}
+
+fn since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
+
+/// Indexes into `history` of earlier prompts about the same problem, best first.
+pub fn related(history: [murmur.settings.HistoryItem], raw: str, provider: str, now: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if starts_fresh(raw) { return out }
+    let common = common_words()
+    let mine = keywords(raw, common)
+    let at: Vec<u64> = []
+    let keys: Vec<Set<str>> = []
+    let seen = Map.new<str, u64>()
+    for i in 0..history.len() {
+        if history[i].style != "prompt" || history[i].provider != provider || murmur.text.words(history[i].raw).len() <= 3 { continue }
+        let k = keywords(history[i].raw, common)
+        for w in k.items_view() { let n = seen.lookup(w) ?? 0; seen.insert(w.clone(), n + 1) }
+        at.push(i)
+        keys.push(move k)
+    }
+    let n = at.len().to_f32()
+    let hits: Vec<(f32, u64)> = []
+    for e in 0..at.len() {
+        let shared: u64 = 0
+        let both: f32 = 0.0
+        for w in mine.items_view() { if keys[e].contains(w) { shared += 1; both += weight(seen, n, w) } }
+        if shared < 2 { continue }
+        // against the shorter of the two: a long new prompt can still continue a short old one
+        let overlap: f32 = both / std.f32.max(std.f32.min(total(seen, n, mine), total(seen, n, keys[e])), std.f32.EPSILON)
+        if overlap < 0.3 { continue }
+        let days: f32 = since(now, history[at[e]].ts).to_f32() / DAY_MS.to_f32()
+        hits.push((overlap * (0.6 + 0.4 / (1.0 + days / 14.0)), at[e]))
+    }
+    hits.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    let said = Set.new<str>()
+    let _ = said.insert(raw.trim())
+    for h in hits {
+        if out.len() < MAX_LINKS && said.insert(history[h.1].raw.trim()) { out.push(h.1) }
+    }
+    if out.is_empty() && refers_back(raw) {
+        // "it still doesn't work": the prompt just before this one
+        let latest: Option<u64> = .None
+        for i in at {
+            if since(now, history[i].ts) >= DAY_MS { continue }
+            if latest is .Some(l) { if history[i].ts >= history[l].ts { latest = .Some(i) } } else { latest = .Some(i) }
+        }
+        if latest is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+/// A word in many prompts ("website") links less than a rare one ("cmake").
+fn weight(seen: Map<str, u64>, n: f32, w: str) -> f32 { std.f32.ln(1.0 + n / (1.0 + (seen.lookup(w) ?? 0).to_f32())) }
+
+fn total(seen: Map<str, u64>, n: f32, k: Set<str>) -> f32 {
+    let sum: f32 = 0.0
+    for w in k.items_view() { sum += weight(seen, n, w) }
+    sum
+}
+
+/// Text that can't close a tag, on one line and at most `max` characters.
+fn safe(t: str, max: u64) -> str {
+    let line = murmur.text.squash(t.replace("<", " ").replace(">", " "))
+    if murmur.text.char_count(line) <= max { return line }
+    let cut = murmur.text.first_chars(line, max)
+    "${cut.trim()}…"
+}
+
+fn ago(ms: u64) -> str {
+    match ms / DAY_MS {
+        0 => "earlier today or yesterday",
+        1 => "1 day ago",
+        d => "$d days ago",
+    }
+}
+
+/// The part of the rewriter's message that carries the linked prompts, cut short.
+pub fn context_block(history: [murmur.settings.HistoryItem], links: [u64], now: u64) -> str {
+    if links.len() == 0 { return "" }
+    let b = "\n<earlier>\n"
+    for i in links {
+        b.push("- ${ago(since(now, history[i].ts))}: ${safe(history[i].raw, 500)}\n")
+        if history[i].findings.len() > 0 { b.push("  found then: ${safe(std.text.join(history[i].findings, " "), 600)}\n") }
+    }
+    b.push(NOTE)
+    b
+}
+
+const NOTE: str = "</earlier>\nThe <earlier> block holds things the same speaker asked before, found automatically. It is background, not part of the request. Where it is clearly the same problem, use it to say in the prompt what \"it\", \"that\" or \"the feature\" means, and what was already asked or tried (one to three sentences, under Context in a sectioned prompt). The transcript wins wherever they differ. Never repeat old requests as new ones, never claim something was done or fixed unless it says so, and leave out anything unrelated. The assistant that gets the prompt can't see this block, so never mention the block itself."

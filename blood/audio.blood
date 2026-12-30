@@ -1,0 +1,136 @@
+/// Signal processing between the microphone and Whisper. Port of the pure parts of
+/// src-tauri/src/audio.rs; opening the microphone is the native shell's job.
+namespace murmur.audio
+
+/// The meter rises at once and falls gently.
+pub fn smooth(prev: f32, v: f32) -> f32 { if v > prev { v } else { prev * 0.82 + v * 0.18 } }
+
+fn rms(x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for v in x { sum += v * v }
+    std.f32.sqrt(sum / std.num.max(x.len(), 1).to_f32())
+}
+
+/// Speech RMS of about 0.01 to 0.2 as 0 to 1.
+pub fn loudness(x: [f32]) -> f32 {
+    std.f32.clamp((std.f32.log10(std.f32.max(rms(x), 0.00001)) + 2.6) / 2.0, 0.0, 1.0)
+}
+
+/// Whether a microphone quiet for `silent_ms` is gone. One that never sent anything gets longer:
+/// Bluetooth headsets take a few seconds to switch on.
+pub fn dropped_out(had_audio: bool, silent_ms: u64) -> bool { silent_ms > (if had_audio { 3000u64 } else { 10000u64 }) }
+
+/// Mono audio at 16 kHz. Whole ratios average; others smooth, then interpolate.
+pub fn resample_to_16k(x: [f32], rate: u32) -> Vec<f32> {
+    if rate == 16000 || rate == 0 || x.len() == 0 { return x.to_vec() }
+    let out: Vec<f32> = []
+    if rate % 16000 == 0 {
+        let f = (rate / 16000).to_u64()
+        let at: u64 = 0
+        while at < x.len() {
+            let end = std.num.min(at + f, x.len())
+            let sum: f32 = 0.0
+            for i in at..end { sum += x[i] }
+            out.push(sum / (end - at).to_f32())
+            at = end
+        }
+        return out
+    }
+    let ratio: f64 = rate.to_f64() / 16000.0
+    let src: Vec<f32> = []
+    if ratio > 1.0 {
+        let w = std.f64.ceil(ratio).to_u64()
+        let acc: f32 = 0.0
+        for i in 0..x.len() {
+            acc += x[i]
+            if i >= w { acc -= x[i - w] }
+            src.push(acc / std.num.min(i + 1, w).to_f32())
+        }
+    } else {
+        src = x.to_vec()
+    }
+    let n = std.f64.floor(x.len().to_f64() / ratio).to_u64()
+    let top = src.len() - 1
+    for i in 0..n {
+        let p: f64 = i.to_f64() * ratio
+        let j = std.f64.floor(p).to_u64()
+        let t = (p - j.to_f64()).to_f32()
+        let a = src[std.num.min(j, top)]
+        let b = src[std.num.min(j + 1, top)]
+        out.push(a + (b - a) * t)
+    }
+    out
+}
+
+/// Loudness gate, so silence doesn't reach Whisper (which invents words from it).
+pub fn has_speech(x: [f32]) -> bool {
+    if x.len() < 4000 { return false }
+    let lo: f32 = std.f32.MAX
+    let hi: f32 = 0.0
+    for w in 0..x.len() / 1600 {
+        let v = rms(x[w * 1600..(w + 1) * 1600])
+        lo = std.f32.min(lo, v)
+        hi = std.f32.max(hi, v)
+    }
+    // a low-gain mic: speech must stand out from the rest of the take
+    hi > 0.006 || (hi > 0.0025 && hi > lo * 2.5)
+}
+
+pub struct Wav {
+    pub samples: Vec<f32>
+    pub rate: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum WavError { NotWav, Unsupported }
+
+fn u16_at(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) }
+fn u32_at(d: [u8], at: u64) -> u32 { u16_at(d, at) | (u16_at(d, at + 2) << 16) }
+
+/// Reads a WAV file as mono. Every length in the file is untrusted: a cut-off file gives the samples
+/// that are there.
+pub fn read_wav(d: [u8]) -> Wav fails { WavError } {
+    if d.len() < 12 || u32_at(d, 0) != 0x46464952 || u32_at(d, 8) != 0x45564157 { fail .NotWav }
+    let format: u32 = 0
+    let channels: u64 = 0
+    let rate: u32 = 0
+    let bits: u32 = 0
+    let at: u64 = 12
+    while at + 8 <= d.len() {
+        let id = u32_at(d, at)
+        let body = at + 8
+        let size = std.num.min(u32_at(d, at + 4).to_u64(), d.len() - body)
+        if id == 0x20746d66 { // "fmt "
+            if size < 16 { fail .NotWav }
+            format = u16_at(d, body)
+            channels = u16_at(d, body + 2).to_u64()
+            rate = u32_at(d, body + 4)
+            bits = u16_at(d, body + 14)
+            if format == 0xFFFE && size >= 26 { format = u16_at(d, body + 24) }
+        } else if id == 0x61746164 { // "data"
+            if channels == 0 || rate == 0 { fail .NotWav }
+            let ok = (format == 1 && bits is 8 | 16 | 24 | 32) || (format == 3 && bits == 32)
+            if !ok { fail .Unsupported }
+            let step = (bits / 8).to_u64()
+            let samples: Vec<f32> = []
+            for f in 0..size / (step * channels) {
+                let sum: f32 = 0.0
+                for c in 0..channels { sum += sample(d, body + (f * channels + c) * step, format, bits) }
+                samples.push(sum / channels.to_f32())
+            }
+            return Wav { samples, rate }
+        }
+        at = body + size + size % 2
+    }
+    fail .NotWav
+}
+
+fn sample(d: [u8], at: u64, format: u32, bits: u32) -> f32 {
+    if format == 3 { return std.f32.from_bits(u32_at(d, at)) }
+    match bits {
+        8 => (d[at].to_f32() - 128.0) / 128.0,
+        16 => u16_at(d, at).to_i16().to_f32() / 32768.0,
+        24 => ((u16_at(d, at) << 8) | (d[at + 2].to_u32() << 24)).to_i32().to_f32() / 2147483648.0,
+        _ => u32_at(d, at).to_i32().to_f32() / 2147483648.0,
+    }
+}
