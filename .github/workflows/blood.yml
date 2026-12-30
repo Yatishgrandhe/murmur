@@ -38,7 +38,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check the version
         if: github.event_name == 'workflow_dispatch'
-        run: grep -qx "pub const VERSION: str = \"${TAG#blood-v}\"" blood/app/commands.blood || { echo "::error::the app's version isn't $TAG"; exit 1; }
+        run: |
+          grep -qx "pub const VERSION: str = \"${TAG#blood-v}\"" blood/app/commands.blood || { echo "::error::the app's version isn't $TAG"; exit 1; }
       - name: Blood (pinned)
         run: |
           cd "$RUNNER_TEMP"
