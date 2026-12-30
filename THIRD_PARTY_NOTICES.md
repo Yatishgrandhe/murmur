@@ -48,6 +48,11 @@ Among the transitive dependencies:
 
 All of these allow distribution as part of an Apache-2.0 project. No dependency requires the GPL or AGPL.
 
+## Murmur Blood
+
+[Blood](https://github.com/anomalyco/blood)'s standard library is compiled into the app in `blood/`: MIT, Copyright (c) 2026 Anomaly (the MIT terms
+above). Its Unicode tables are Copyright © 1991-2026 Unicode, Inc., under the [Unicode License V3](https://www.unicode.org/license.txt).
+
 ## JavaScript
 
 The app's own interface (`ui/`) is plain HTML, CSS and JavaScript with no runtime npm packages. Build and test tools
