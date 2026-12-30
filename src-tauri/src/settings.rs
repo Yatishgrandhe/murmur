@@ -61,6 +61,12 @@ pub struct Settings {
     /// Prompt Mode web research: "button" (a Research button on the pill), "auto" (also by itself
     /// when the problem needs facts from the web) or "off".
     pub research: String,
+    /// Phrases that paste a saved text ("my address").
+    pub snippets: Vec<crate::snippets::Snippet>,
+    /// Language the text is written in ("es"), whatever was spoken. "" = the language spoken.
+    pub write_in: String,
+    /// Ending a message with "send it" presses Return after pasting (chat apps and AI assistants only).
+    pub voice_send: bool,
     /// Which one-time migrations this file has had (see `migrated`). Its own field default: a file
     /// written before the field existed must read as 0, not as the current revision.
     #[serde(default)]
@@ -99,6 +105,9 @@ impl Default for Settings {
             prompt_questions: true,
             link_context: true,
             research: "button".into(),
+            snippets: vec![],
+            write_in: String::new(),
+            voice_send: false,
             settings_rev: SETTINGS_REV,
         }
     }
@@ -109,6 +118,9 @@ pub const PROVIDERS: [&str; 5] = ["claude", "codex", "anthropic", "openai", "off
 pub const STYLES: [&str; 6] = ["clean", "polished", "casual", "email", "prompt", "custom"];
 pub const VOICES: [&str; 3] = ["local", "chatgpt", "system"];
 pub const RESEARCH: [&str; 3] = ["button", "auto", "off"];
+/// Languages the AI can write in (code, name used in the instructions).
+pub const WRITE_IN: [(&str, &str); 14] = [("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"), ("it", "Italian"), ("pt", "Portuguese"),
+    ("hi", "Hindi"), ("te", "Telugu"), ("ta", "Tamil"), ("zh", "Chinese"), ("ja", "Japanese"), ("ko", "Korean"), ("ar", "Arabic"), ("ru", "Russian")];
 /// Longest wake phrase, in words (the settings page says 1–4).
 pub const WAKE_MAX_WORDS: usize = 4;
 /// Range for the hands-free end-of-speech pause.
@@ -125,6 +137,13 @@ pub fn normalize_wake_phrase(p: &str) -> String {
 }
 
 impl Settings {
+    /// The language to translate into, or None to keep the one spoken. Edits of selected text say
+    /// themselves what to do.
+    pub fn translate_to(&self) -> Option<&'static str> {
+        if self.style == "edit" { return None; }
+        WRITE_IN.iter().find(|(c, _)| *c == self.write_in).map(|(_, n)| *n)
+    }
+
     /// One-time changes to a settings file from an older version. Call once on load, before
     /// `normalized`.
     pub fn migrated(mut self) -> Self {
@@ -162,6 +181,9 @@ impl Settings {
         or_default(&mut self.openai_model, &d.openai_model);
         let mut seen = std::collections::HashSet::new();
         self.dictionary = self.dictionary.iter().map(|w| w.trim().to_string()).filter(|w| !w.is_empty() && seen.insert(w.clone())).collect();
+        self.snippets = crate::snippets::normalized(&self.snippets);
+        let w = self.write_in.trim().to_string();
+        self.write_in = if WRITE_IN.iter().any(|(c, _)| *c == w) { w } else { String::new() };
         self.context_styles.retain(|_, v| v == "main" || STYLES.contains(&v.as_str()));
         self.wake_phrase = normalize_wake_phrase(&self.wake_phrase);
         self.end_pause_ms = self.end_pause_ms.clamp(END_PAUSE_RANGE.0, END_PAUSE_RANGE.1);
@@ -227,7 +249,12 @@ pub fn save<T: Serialize>(path: &Path, v: &T) -> Result<(), String> {
     }
     let b = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    // dictations and snippets are private: only this user may read the file
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let written = open.open(&tmp).and_then(|mut f| {
         use std::io::Write;
         f.write_all(&b)?;
         f.sync_all()
@@ -301,6 +328,27 @@ mod tests {
         assert_eq!(serde_json::to_value(&d).unwrap(), serde_json::to_value(&n).unwrap());
         // the paste setting starts off: the dictation stays on the clipboard
         assert!(!d.restore_clipboard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_are_private_and_stay_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.json");
+        for _ in 0..2 {
+            save(&p, &Settings::default()).unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_in_takes_known_languages_only() {
+        let with = |w: &str| Settings { write_in: w.into(), ..Default::default() }.normalized();
+        assert_eq!(with(" es ").translate_to(), Some("Spanish"));
+        assert_eq!(with("klingon").write_in, "");
+        assert_eq!(with("").translate_to(), None);
+        assert_eq!(Settings { style: "edit".into(), ..with("es") }.translate_to(), None);
     }
 
     #[test]

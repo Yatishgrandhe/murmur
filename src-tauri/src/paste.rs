@@ -255,6 +255,14 @@ fn press_paste() -> Result<(), String> {
     r
 }
 
+/// Presses Return, for a message that ended with "send it".
+pub fn press_return() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    wait_for_modifiers();
+    let mut e = Enigo::new(&Settings::default()).map_err(|e| format!("Keyboard access unavailable: {e}"))?;
+    e.key(Key::Return, Direction::Click).map_err(|e| e.to_string())
+}
+
 /// macOS needs permission to send the paste keystroke. Posting key events is its own check
 /// (PostEvent, granted through the Accessibility list); on some macOS versions it and
 /// AXIsProcessTrusted disagree, so either one is enough.

@@ -18,6 +18,7 @@ pub mod research;
 pub mod selection;
 pub mod settings;
 pub mod setup;
+pub mod snippets;
 pub mod stt;
 pub mod updater;
 pub mod vad;
@@ -638,7 +639,18 @@ fn pipeline(app: &AppHandle, c: &Arc<Core>, sess: Session, run: u64) {
     }
 
     let note = lost.then(|| MIC_LOST.to_string());
-    deliver(app, c, &s, raw, pending, seconds, t0, selection, &target, run, note);
+    // a snippet's phrase said on its own: paste its saved text, no AI involved
+    if selection.is_none() {
+        if let Some(text) = snippets::matching(&s.snippets, &raw).map(String::from) {
+            if let Ok(p) = pending {
+                p.cancel();
+            }
+            s.style = "snippet".into();
+            return type_and_record(app, c, &s, raw, text, "snippet".into(), None, seconds, t0, &target, run, Extras { note, ..Default::default() });
+        }
+    }
+    let (raw, send) = if s.voice_send && selection.is_none() && snippets::may_send(apps::context_of(&target)) { snippets::split_send(&raw) } else { (raw, false) };
+    deliver(app, c, &s, raw, pending, seconds, t0, selection, &target, run, note, send);
 }
 
 const MIC_LOST: &str = "The microphone dropped out partway, so only what it heard before that was captured.";
@@ -662,7 +674,7 @@ fn without_wake(full: String, w: &WakeTake, audio: &[f32], s: &Settings) -> Stri
 /// Rewrites `raw` (if an AI is set up), types/copies the result, and records it in history.
 /// With a `selection`, `raw` is an instruction for it and the result replaces the selected text.
 #[allow(clippy::too_many_arguments)]
-fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>, target: &apps::Frontmost, run: u64, note: Option<String>) {
+fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: Result<llm::Pending, String>, seconds: f32, t0: Instant, selection: Option<String>, target: &apps::Frontmost, run: u64, note: Option<String>, send: bool) {
     let mut warning = None;
     let mut used = s.provider.clone();
     if let Some(sel) = selection {
@@ -698,13 +710,13 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
         *c.last_active.lock() = Instant::now();
         return;
     }
-    let mut extras = Extras { note, ..Default::default() };
+    let mut extras = Extras { note, send, ..Default::default() };
     let text = match pending {
         Ok(p) if p.is_off() => {
             used = "off".into();
             raw.clone()
         }
-        Ok(p) => match llm::trivial_for(&raw, &s.style) {
+        Ok(p) => match llm::trivial_for(&raw, &s.style).filter(|_| s.translate_to().is_none()) {
             Some(t) => {
                 p.cancel();
                 t
@@ -731,7 +743,7 @@ fn deliver(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, pending: R
                     (true, n) => format!("prompt:{label}, using {n} earlier prompt{}", if n == 1 { "" } else { "s" }),
                 }), false);
                 let message = llm::message_with(&s.style, &raw, &memory::context_block(&earlier.iter().collect::<Vec<_>>(), now), research.is_some());
-                let written = p.finish_with(&raw, &message).map(|t| llm::scrub(&t, &raw)).map(|t| {
+                let written = p.finish_with(&raw, &message).map(|t| llm::scrub_as(&t, &raw, s.translate_to().is_some())).map(|t| {
                     // Prompt Mode with questions off, or "no questions" said aloud: no question line, whatever the model wrote
                     if s.style == "prompt" && (!s.prompt_questions || llm::forbids_questions(&raw)) { llm::strip_questions(&t) } else { t }
                 });
@@ -789,6 +801,8 @@ struct Extras {
     findings: Vec<String>,
     /// Something to tell the user about the take itself (the microphone dropped out).
     note: Option<String>,
+    /// "Send it" was said: press Return once the text is in.
+    send: bool,
 }
 
 /// Types (or copies) the final text into the app the dictation began in and adds it to history.
@@ -824,11 +838,21 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
         const NOTE: &str = "This app runs as administrator, so Windows blocks typing into it. The text is on your clipboard: Ctrl+V.";
         (copied, warning) = copy_instead(&text, Some(warning.map_or_else(|| NOTE.to_string(), |w| format!("{NOTE} {w}"))));
     } else if paste::accessibility_ok() {
-        if let Err(e) = paste::paste(&text, s.restore_clipboard) {
-            warning = Some(match paste::copy(&text) {
-                Ok(()) => format!("Couldn't paste ({e}). It's on your clipboard."),
-                Err(_) => format!("Couldn't paste ({e}). The text is in History."),
-            });
+        // a message with a warning (the AI failed, half the words are missing) is for the user to check first
+        let send = extras.send && warning.is_none();
+        match paste::paste(&text, s.restore_clipboard) {
+            Ok(()) if send => {
+                if let Err(e) = send_pasted(target, || run_id(c) == run) {
+                    warning = Some(e);
+                }
+            }
+            Ok(()) => {}
+            Err(e) => {
+                warning = Some(match paste::copy(&text) {
+                    Ok(()) => format!("Couldn't paste ({e}). It's on your clipboard."),
+                    Err(_) => format!("Couldn't paste ({e}). The text is in History."),
+                });
+            }
         }
     } else {
         // no paste permission: hand the rephrased text over via the clipboard instead
@@ -853,6 +877,19 @@ fn type_and_record(app: &AppHandle, c: &Arc<Core>, s: &Settings, raw: String, te
     }
     emit_phase(app, "done", Some(text), done_detail(copied, warning), false);
     *c.last_active.lock() = Instant::now();
+}
+
+/// "Send it": presses Return in the app the text just went into. Not if that app is no longer in
+/// front, or the take was stopped: Return must never land anywhere else.
+fn send_pasted(target: &apps::Frontmost, current: impl Fn() -> bool) -> Result<(), String> {
+    std::thread::sleep(Duration::from_millis(250)); // the app reads the clipboard a moment after the keystroke
+    let now = apps::frontmost();
+    let same = now.pid == target.pid && now.window == target.window && now.host == target.host;
+    if !same || !current() {
+        return Err("Pasted, but not sent: you switched to something else.".into());
+    }
+    report("send", serde_json::json!(null));
+    paste::press_return().map_err(|e| format!("Pasted, but not sent ({e})."))
 }
 
 /// Puts an item at the top of History and writes it to disk. Err: why the file couldn't be written
@@ -1973,6 +2010,7 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", "Open Murmur…", true, None::<&str>)?;
             let dictate = MenuItem::with_id(app, "dictate", "Start Dictation", true, None::<&str>)?;
             let _ = DICTATE_ITEM.set(dictate.clone());
+            let copy_last = MenuItem::with_id(app, "copy-last", "Copy Last Dictation", true, None::<&str>)?;
             let history = MenuItem::with_id(app, "history", "History", true, None::<&str>)?;
             let prompt_on = state.settings.lock().style == "prompt";
             let prompt_mode = CheckMenuItem::with_id(app, "prompt", "Prompt Mode: turn speech into AI prompts", true, prompt_on, None::<&str>)?;
@@ -1980,7 +2018,7 @@ pub fn run() {
             let _ = PROMPT_ITEM.set(prompt_mode.clone());
             let quit = MenuItem::with_id(app, "quit", "Quit Murmur", true, Some("CmdOrCtrl+Q"))?;
             let update = MenuItem::with_id(app, "update", "Check for Updates…", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&dictate, &prompt_mode, &PredefinedMenuItem::separator(app)?, &open, &history, &update, &PredefinedMenuItem::separator(app)?, &quit])?;
+            let menu = Menu::with_items(app, &[&dictate, &copy_last, &prompt_mode, &PredefinedMenuItem::separator(app)?, &open, &history, &update, &PredefinedMenuItem::separator(app)?, &quit])?;
             TrayIconBuilder::with_id("murmur")
                 // macOS: monochrome template that adapts to the menu bar; elsewhere: the color icon
                 .icon(tauri::image::Image::from_bytes(if cfg!(target_os = "macos") {
@@ -2014,6 +2052,22 @@ pub fn run() {
                     }
                     "open" => show_main(app, None),
                     "history" => show_main(app, Some("history")),
+                    "copy-last" => {
+                        // off the menu's thread: another app may hold the clipboard for a moment
+                        let last = core(app).history.lock().first().map(|i| i.text.clone());
+                        let a = app.clone();
+                        std::thread::spawn(move || {
+                            let (phase, text, detail) = match last.map(|t| paste::copy(&t).map(|_| t)) {
+                                Some(Ok(t)) => ("done", Some(t), Some("copied".to_string())),
+                                Some(Err(e)) => ("error", None, Some(format!("Couldn't copy the text ({e}). It's in History."))),
+                                None => ("error", None, Some("Nothing dictated yet.".to_string())),
+                            };
+                            if *core(&a).mode.lock() == Mode::Idle {
+                                position_overlay(&a);
+                                emit_phase(&a, phase, text, detail, false);
+                            }
+                        });
+                    }
                     "update" => {
                         if updater::is_ready() && *core(app).mode.lock() == Mode::Idle {
                             let a = app.clone();

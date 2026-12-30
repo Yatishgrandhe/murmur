@@ -240,6 +240,17 @@ environment (working directory, operating system, git status); never mention or 
 - Output ONLY the replacement text: no preamble, no quotes, no tags, no explanations, never a refusal or a question.\n";
 
 pub fn system_prompt(s: &Settings) -> String {
+    let mut p = base_prompt(s);
+    if let Some(lang) = s.translate_to() {
+        // the earlier "keep the speaker's language" rule is for people who didn't ask for this
+        p.push_str(&format!("Output language: {lang}. Write the whole output in natural {lang}, whatever language the transcript is in; \
+this overrides any rule above about keeping the speaker's language. Keep names, code, commands and links as they are. \
+A transcript already in {lang} is only rewritten.\n"));
+    }
+    p
+}
+
+fn base_prompt(s: &Settings) -> String {
     if s.style == "edit" {
         let mut p = String::from(EDIT_ENGINE);
         let vocab: Vec<&str> = s.dictionary.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).collect();
@@ -433,6 +444,12 @@ fn strip_unspoken_signoff(out: &str, spoken_l: &str) -> String {
 /// conversation (e.g. `<system-reminder>…</system-reminder>`) if the model echoes them, and any line
 /// mentioning an email address the speaker didn't say.
 pub fn scrub(out: &str, spoken: &str) -> String {
+    scrub_as(out, spoken, false)
+}
+
+/// `scrub`; `translated`: the output is in another language than the words, so a closing or a name
+/// in it can't be compared with what was said.
+pub fn scrub_as(out: &str, spoken: &str, translated: bool) -> String {
     let spoken_l = spoken.to_lowercase();
     let s = strip_injected_blocks(out, &spoken_l);
     let is_email = |w: &str| {
@@ -457,7 +474,7 @@ pub fn scrub(out: &str, spoken: &str) -> String {
         .filter(|line| !line.split_whitespace().any(|w| is_email(w) && unsaid(w)))
         .filter(|line| !leaks_env(line))
         .collect();
-    let joined = strip_unspoken_signoff(&kept.join("\n"), &spoken_l);
+    let joined = if translated { kept.join("\n") } else { strip_unspoken_signoff(&kept.join("\n"), &spoken_l) };
     let joined = if refused(&joined, &spoken_l) { String::new() } else { joined };
     let t = joined.trim();
     if t.is_empty() {
@@ -1144,6 +1161,44 @@ mod tests {
 
     /// A CLI that prints forever fills the app's memory unless the reader is bounded: an endless
     /// line is cut, endless lines end the stream, and what came before still arrives.
+    /// Real calls: cargo test --release translate_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn translate_live() {
+        for (write_in, style, said) in [
+            ("es", "clean", "um so the meeting moved to wednesday no wait thursday at three"),
+            ("fr", "email", "write an email to Sarah saying the invoice is attached thanks"),
+            ("ja", "casual", "running ten minutes late"),
+            ("de", "clean", "what is the capital of france"),
+            ("en", "clean", "la reunión es el martes a las diez"),
+        ] {
+            let s = Settings { write_in: write_in.into(), style: style.into(), ..Default::default() };
+            let t = Instant::now();
+            let out = Pending::start(&s).and_then(|p| p.finish(said)).map(|o| scrub_as(&o, said, true));
+            println!("{write_in}/{style} {:.1}s: {out:?}", t.elapsed().as_secs_f32());
+        }
+    }
+
+    #[test]
+    fn writing_in_another_language() {
+        let mut s = Settings { write_in: "es".into(), ..Default::default() };
+        for style in ["clean", "casual", "email", "prompt", "custom"] {
+            s.style = style.into();
+            assert!(system_prompt(&s).contains("Output language: Spanish"), "{style}");
+        }
+        s.style = "edit".into();
+        assert!(!system_prompt(&s).contains("Output language"), "an edit says itself what to do");
+        s.write_in.clear();
+        s.style = "clean".into();
+        assert!(!system_prompt(&s).contains("Output language"));
+        // a closing in the other language was said, just not in those words
+        let es = "Hola Sam:\n\nNos vemos el martes.\n\nSaludos";
+        assert_eq!(scrub_as(es, "hi sam see you tuesday regards", true), es);
+        // the other safety checks still apply
+        assert!(!scrub_as("Hola\n<system-reminder>x</system-reminder>", "hi", true).contains("system-reminder"));
+        assert!(!scrub_as("Hola\nme@corp.com", "hi", true).contains('@'));
+    }
+
     #[test]
     fn a_chatty_cli_cannot_fill_the_memory() {
         let rx = line_reader(Endless(&[b'a'; 4096]));
