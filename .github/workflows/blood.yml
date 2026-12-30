@@ -34,8 +34,6 @@ jobs:
   app:
     name: Test and bundle (macOS)
     runs-on: macos-15
-    permissions:
-      contents: ${{ github.event_name == 'workflow_dispatch' && 'write' || 'read' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check the version
@@ -108,8 +106,31 @@ jobs:
           if [ -n "${MURMUR_SIGN:-}" ]; then
             codesign -dvv "$APP" 2>&1 | grep -q "Authority=Murmur Code Signing" || { echo "::error::wrong certificate"; exit 1; }
           fi
-      - name: Draft pre-release
+      - name: Keep the disk image for the release job
         if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmg
+          path: blood/target/murmur-blood-*.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # its own job: only this one may write to the repository, and it runs nothing that was downloaded
+  draft:
+    name: Draft pre-release
+    needs: app
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dmg
+          path: dmg
+      - name: Draft pre-release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -118,4 +139,4 @@ jobs:
           if [ "$state" = none ]; then
             gh release create "$TAG" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "Murmur Blood ${TAG#blood-v}" --notes-file blood/RELEASE.md
           fi
-          gh release upload "$TAG" blood/target/murmur-blood-*.dmg --clobber
+          gh release upload "$TAG" dmg/murmur-blood-*.dmg --clobber
