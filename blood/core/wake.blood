@@ -1,0 +1,321 @@
+/// Wake word ("Hey Murmur"), fully on-device: a loudness segmenter finds short bursts of speech, and
+/// only those clips are transcribed and matched against the phrase. Port of src-tauri/src/wake.rs.
+namespace murmur.wake
+
+const RATE: u64 = 16000
+const FRAME: u64 = 480 // 30 ms
+const CHECK_PAUSE: u64 = 5600 // 0.35 s: check what was said
+const CHECK_AFTER: u64 = 32000 // 2 s without a pause: check while they are still talking
+const END_SILENCE: u64 = 11200 // 0.7 s ends an utterance
+const MAX_LEN: u64 = 128000 // longest utterance, 8 s
+const MIN_SPEECH: u64 = 4800
+const PRE_ROLL: u64 = 4800
+const FLOOR_WINDOW: f32 = 48000.0
+const MAX_CHECKS: u64 = 2
+
+/// Cuts a 16 kHz stream into utterances and says when to check one for the phrase: at the first
+/// short pause, or 2 s into speech that hasn't paused, at most `MAX_CHECKS` times each.
+pub struct Segmenter {
+    buf: Vec<f32>
+    frame_sq: f32 = 0.0
+    frame_len: u64 = 0
+    in_speech: bool = false
+    /// an utterance ran past `MAX_LEN`: nothing is collected until it pauses
+    draining: bool = false
+    silence: u64 = 0
+    onset: u64 = 0
+    checks: u64 = 0
+    unchecked: bool = false
+    floor: murmur.endpoint.RollingMin
+    t: u64 = 0
+}
+
+pub fn Segmenter.new() -> Segmenter {
+    Segmenter { buf: [], floor: murmur.endpoint.RollingMin.new(FLOOR_WINDOW) }
+}
+
+pub fn Segmenter.reset(mut s: Segmenter) {
+    s.buf.clear()
+    s.frame_sq = 0.0
+    s.frame_len = 0
+    s.in_speech = false
+    s.draining = false
+    s.silence = 0
+}
+
+/// Feeds 16 kHz mono samples; returns clips to check, each everything from the start of the
+/// utterance (plus pre-roll) to the last sample fed.
+pub fn Segmenter.push(mut s: Segmenter, samples: [f32]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    let due = false
+    for x in samples {
+        s.buf.push(x)
+        s.frame_sq += x * x
+        s.frame_len += 1
+        if s.frame_len < FRAME { continue }
+        let rms = std.f32.sqrt(s.frame_sq / FRAME.to_f32())
+        s.frame_sq = 0.0
+        s.frame_len = 0
+        s.t += FRAME
+        if rms > 0.0 { s.floor.push(s.t.to_f32(), rms) }
+        let floor: f32 = s.floor.min() ?? 0.0
+        let loud = rms > std.f32.max(floor * 3.0, 0.004)
+        s.silence = if loud { 0 } else { s.silence + FRAME }
+        let len = s.buf.len()
+        if s.in_speech {
+            if loud { s.unchecked = true }
+            let quiet = s.onset + s.silence
+            let spoken = if len > quiet { len - quiet } else { 0 }
+            let paused = s.silence >= CHECK_PAUSE && s.unchecked
+            let long = s.checks == 0 && len - s.onset >= CHECK_AFTER
+            if s.checks < MAX_CHECKS && spoken >= MIN_SPEECH && (paused || long) {
+                due = true
+                s.checks += 1
+                s.unchecked = false
+            }
+            let too_long = len >= MAX_LEN
+            if s.silence >= END_SILENCE || too_long {
+                if due { out.push(s.buf.clone()) }
+                due = false
+                s.buf.clear()
+                s.in_speech = false
+                s.draining = too_long && s.silence < CHECK_PAUSE
+            }
+            continue
+        }
+        if s.draining {
+            s.draining = s.silence < CHECK_PAUSE
+        } else if loud {
+            s.in_speech = true
+            s.onset = if len > FRAME { len - FRAME } else { 0 }
+            s.checks = 0
+            s.unchecked = true
+        }
+        let keep = if s.in_speech { PRE_ROLL + FRAME } else { PRE_ROLL }
+        if len > keep {
+            let cut = len - keep
+            s.buf.drop_front(cut)
+            s.onset = if s.onset > cut { s.onset - cut } else { 0 }
+        }
+    }
+    if due { out.push(s.buf.clone()) }
+    out
+}
+
+/// A word of the transcript: lowercase text, phonetic key, and where it ends in the original.
+struct Tok {
+    word: str
+    key: str
+    end: u64
+}
+
+/// Words are runs of alphanumerics and apostrophes; everything else separates them.
+fn tokenize(s: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_alphanumeric(d.c) || d.c == '\'' {
+            if start.is_none() { start = .Some(at) }
+        } else {
+            if start is .Some(a) { push_tok(mut out, s, a, at) }
+            start = .None
+        }
+        at += d.len
+    }
+    if start is .Some(a) { push_tok(mut out, s, a, s.len()) }
+    out
+}
+
+fn push_tok(mut out: Vec<Tok>, s: str, from: u64, to: u64) {
+    let word = std.text.lower(s[from..to])
+    let key = phonetic(word)
+    out.push(Tok { word, key, end: to })
+}
+
+/// Vowels (and y) become one class, c/q to k, z to s, repeats collapse, a trailing plural s drops:
+/// "Mermer", "Murmer", "Myrmur" and "Murmurs" all key to "marmar".
+fn phonetic(word: str) -> str {
+    let keys: Vec<std.text.Char> = []
+    for c in word.chars() {
+        if !std.text.is_alphanumeric(c) { continue }
+        let u: u32 = std.text.lower_char(c)
+        let k: u32 = match u {
+            'a' | 'e' | 'i' | 'o' | 'u' | 'y' => 'a',
+            'c' | 'q' => 'k',
+            'z' => 's',
+            _ => u,
+        }
+        if keys.len() > 0 {
+            let prev: u32 = keys[keys.len() - 1]
+            if prev == k { continue }
+        }
+        keys.push(std.text.Char(k))
+    }
+    let key = ""
+    for c in keys { std.text.push_char(mut key, c) }
+    if key.len() > 3 && key.ends_with("s") { return key[0..key.len() - 1].clone() }
+    key
+}
+
+fn char_codes(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() { let u: u32 = c; out.push(u) }
+    out
+}
+
+fn edit_distance(x: str, y: str) -> u64 {
+    let a = char_codes(x)
+    let b = char_codes(y)
+    let prev: Vec<u64> = []
+    for j in 0..=b.len() { prev.push(j) }
+    for i in 1..=a.len() {
+        let cur: Vec<u64> = [i]
+        for j in 1..=b.len() {
+            let cost: u64 = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            cur.push(std.num.min(std.num.min(prev[j] + 1, cur[j - 1] + 1), prev[j - 1] + cost))
+        }
+        prev = cur
+    }
+    prev[b.len()]
+}
+
+/// Exact for short keys, one sound off for most names.
+fn similar(key: str, target: str) -> bool {
+    let n = target.len()
+    edit_distance(key, target) <= (if n <= 3 { 0u64 } else if n <= 7 { 1u64 } else { 2u64 })
+}
+
+/// `similar`, and starting with the same sound: "farmer" is one letter from "murmur".
+fn is_name(key: str, name: str) -> bool {
+    if key.is_empty() || name.is_empty() { return key.is_empty() && name.is_empty() }
+    let a: u32 = std.text.decode_char(key, 0).c
+    let b: u32 = std.text.decode_char(name, 0).c
+    a == b && similar(key, name)
+}
+
+const GREETINGS: [str; 7] = ["hey", "hi", "okay", "ok", "a", "hay", "hei"]
+/// Short sounds before the phrase ("Um, hey Murmur"); at most two are skipped.
+const FILLERS: [str; 14] = ["um", "umm", "uh", "uhh", "uhm", "oh", "ah", "er", "erm", "hmm", "hm", "so", "well", "okay"]
+const MAX_FILLERS: u64 = 2
+/// What Whisper writes for "murmur" when it isn't told to expect it.
+const HEARD_AS: [str; 8] = ["mama", "muma", "rumor", "ruma", "remember", "murr", "murrow", "mers"]
+
+fn among(w: str, list: [str]) -> bool {
+    for x in list { if x == w { return true } }
+    false
+}
+
+/// Matches the name at `j`, as one token or two adjacent ones ("Mur mur"); the last token used.
+fn match_name(toks: [Tok], j: u64, name: str) -> Option<u64> {
+    if j >= toks.len() { return .None }
+    if is_name(toks[j].key, name) { return .Some(j) }
+    if j + 1 >= toks.len() { return .None }
+    if phonetic("${toks[j].word}${toks[j + 1].word}") == name { .Some(j + 1) } else { .None }
+}
+
+/// Matches the whole phrase starting at token `i`; the last token used.
+fn match_at(toks: [Tok], i: u64, prefix: [Tok], name: str) -> Option<u64> {
+    if prefix.len() == 0 { return match_name(toks, i, name) }
+    if i >= toks.len() { return .None }
+    if !among(toks[i].word, GREETINGS) && !similar(toks[i].key, prefix[0].key) {
+        // greeting and name glued into one word: "Heymurmur"
+        if prefix.len() == 1 && glued(toks[i].key, prefix[0].key, name) { return .Some(i) }
+        return .None
+    }
+    let j = i + 1
+    for k in 1..prefix.len() {
+        if j >= toks.len() || !similar(toks[j].key, prefix[k].key) { return .None }
+        j += 1
+    }
+    if match_name(toks, j, name) is .Some(last) { return .Some(last) }
+    if prefix.len() == 1 && j < toks.len() && toks[j].word == "there" { return match_name(toks, j + 1, name) }
+    .None
+}
+
+fn glued(key: str, first: str, name: str) -> bool {
+    for g in GREETINGS { if glued_to(key, phonetic(g), name) { return true } }
+    glued_to(key, first, name)
+}
+
+fn glued_to(key: str, greeting: str, name: str) -> bool {
+    greeting.len() >= 2 && key.starts_with(greeting) && is_name(key[greeting.len()..], name)
+}
+
+fn has_word(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// Punctuation and space that may follow the phrase.
+fn is_gap(c: std.text.Char) -> bool {
+    let u: u32 = c
+    std.text.is_whitespace(c) || u is ',' | '.' | ';' | ':' | '!' | '?' | '-' | 0x2013 | 0x2014 | 0x2026
+}
+
+/// `s` without Unicode whitespace at either end, and without leading gaps if `gaps`.
+fn strip(s: str, gaps: bool) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let d = std.text.decode_char(s, from)
+        if !(if gaps { is_gap(d.c) } else { std.text.is_whitespace(d.c) }) { break }
+        from += d.len
+    }
+    let to = from
+    let at = from
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !std.text.is_whitespace(d.c) { to = at }
+    }
+    s[from..to].clone()
+}
+
+/// If the transcript opens with the wake phrase, what was said after it ("" if nothing). The last
+/// word of the phrase is the name; the words before it are a fuzzy greeting.
+pub fn match_wake(transcript: str, phrase: str) -> Option<str> {
+    let toks = tokenize(transcript)
+    let target = tokenize(phrase)
+    if target.is_empty() { return .None }
+    let split = target.len() - 1
+    let name = target[split].key.clone()
+    if name.is_empty() { return .None }
+    for skip in 0..=MAX_FILLERS {
+        if skip > 0 {
+            if skip > toks.len() { break }
+            // Whisper sometimes writes a noise before "hey" as "I'm"
+            let im = toks[skip - 1].word == "i'm" && skip < toks.len() && toks[skip].word == "hey"
+            if !im && !among(toks[skip - 1].word, FILLERS) { break }
+        }
+        if match_at(toks, skip, target.view_of()[0..split], name) is .Some(last) {
+            let rest = strip(transcript[toks[last].end..], true)
+            return .Some(if has_word(rest) { rest } else { "" })
+        }
+    }
+    .None
+}
+
+/// Second opinion on a clip that matched: `unprompted` is the same clip decoded without the phrase
+/// as a spelling hint. Only the default name has known mishearings.
+pub fn confirm_wake(unprompted: str, phrase: str) -> bool {
+    let target = tokenize(phrase)
+    if target.is_empty() || target[target.len() - 1].word != "murmur" { return true }
+    if match_wake(unprompted, phrase).is_some() { return true }
+    let toks = tokenize(unprompted)
+    let i: u64 = 0
+    while i < toks.len() && among(toks[i].word, FILLERS) && !among(toks[i].word, GREETINGS) { i += 1 }
+    i + 1 < toks.len() && among(toks[i].word, GREETINGS) && among(toks[i + 1].word, HEARD_AS)
+}
+
+/// A wake-word take without the phrase that opens it, first letter capitalised. Unchanged when it
+/// doesn't open with the phrase.
+pub fn strip_wake(transcript: str, phrase: str) -> str {
+    let .Some(rest) = match_wake(transcript, phrase) else { return transcript.clone() }
+    if rest.is_empty() { return "" }
+    let d = std.text.decode_char(rest, 0)
+    let out = ""
+    std.text.push_char(mut out, std.text.upper_char(d.c))
+    out.push(rest[d.len..])
+    out
+}

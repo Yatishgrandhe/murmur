@@ -1,0 +1,461 @@
+/// Building the message for the AI and cleaning what comes back. Port of the pure half of
+/// src-tauri/src/llm.rs; starting the AI is not in here.
+namespace murmur.rewrite
+
+/// Follow-up requests after a cut-off answer: stops a runaway loop, never limits a real prompt.
+pub const MAX_CONTINUATIONS: u64 = 6
+
+pub fn timeout_ms(style: str) -> u64 { if style == "prompt" || style == "edit" { 180_000 } else { 45_000 } }
+
+/// Lower case with curly apostrophes made straight.
+priv fn plain(s: str) -> str { std.text.lower(s).replace("’", "'") }
+
+priv fn spaced(s: str) -> str {
+    let t = murmur.text.squash(s)
+    " $t "
+}
+
+/// The speaker told the prompt not to ask them anything ("no questions", "don't ask me questions").
+/// Each clause is judged on its own, and one that only talks about the phrase doesn't count.
+pub fn forbids_questions(spoken: str) -> bool {
+    let clauses = plain(spoken).replace("!", ".").replace("?", ".").replace(";", ".").replace("\n", ".")
+    for clause in clauses.split(".") {
+        let c = ""
+        for ch in clause.chars() {
+            if std.text.is_alphanumeric(ch) || ch == '\'' { std.text.push_char(mut c, ch) } else { c.push(" ") }
+        }
+        c = spaced(c)
+        let asks = murmur.text.contains_any(c, [
+            " no questions ", " no clarifying questions ", " no follow up questions ", " without asking questions ",
+            " without asking any questions ", " without questions ", " don't ask questions ", " dont ask questions ",
+            " don't ask any questions ", " don't ask me questions ", " don't ask me any questions ", " do not ask questions ",
+            " do not ask any questions ", " don't ask clarifying questions ",
+        ]) || (murmur.text.contains_any(c, [" don't ask ", " do not ask ", " never ask ", " dont ask "])
+            && (c.contains("question") || c.contains(" anything ")))
+        if asks && !murmur.text.contains_any(c, [
+            " if i say ", " when i say ", " whenever i say ", " say no ", " says no ", " saying no ", " said no ", " always say ", " should say ",
+        ]) { return true }
+    }
+    false
+}
+
+/// How many of `cues` were said, as whole words.
+priv fn score(said: str, cues: [str]) -> u64 {
+    let n: u64 = 0
+    for c in cues { if said.contains(" $c ") { n += 1 } }
+    n
+}
+
+/// What the dictated prompt is about: the mode with the most distinct cues, "general" for a tie or none.
+pub fn prompt_mode(transcript: str) -> str {
+    let t = ""
+    for c in std.text.lower(transcript).chars() {
+        if std.text.is_alphanumeric(c) || c == '+' || c == '#' { std.text.push_char(mut t, c) } else { t.push(" ") }
+    }
+    let said = spaced(t)
+    let scores: [(str, u64)] = [
+        ("coding", score(said, ["code", "bug", "function", "api", "rust", "python", "javascript", "typescript", "react", "compile",
+            "build", "test", "tests", "refactor", "repo", "endpoint", "database", "sql", "error", "crash", "deploy", "script",
+            "regex", "css", "html", "frontend", "backend", "debug", "stack trace", "pull request", "commit", "implement",
+            "app", "component", "server", "release", "cli", "json", "token", "tokens", "pipeline"])),
+        ("writing", score(said, ["write", "email", "essay", "blog", "post", "article", "letter", "story", "rewrite", "draft",
+            "tone", "copy", "headline", "caption", "speech", "poem", "cover letter", "linkedin", "tweet", "newsletter", "edit"])),
+        ("research", score(said, ["research", "find", "sources", "papers", "articles", "compare", "latest", "history",
+            "explain", "learn", "what is", "how does", "why does", "studies", "evidence", "citations", "look up", "overview"])),
+        ("analysis", score(said, ["analyze", "analyse", "analysis", "data", "spreadsheet", "csv", "metrics", "numbers", "chart",
+            "trend", "trends", "statistics", "revenue", "dataset", "forecast", "evaluate", "breakdown", "kpi", "survey"])),
+        ("planning", score(said, ["plan", "schedule", "roadmap", "itinerary", "trip", "timeline", "milestones", "strategy",
+            "steps", "organize", "weekly", "goals", "budget", "launch plan", "agenda", "prioritize"])),
+    ]
+    let best = "general"
+    let most: u64 = 0
+    for (mode, n) in scores {
+        if n > most { most = n; best = mode.clone() } else if n == most && n > 0 { best = "general" }
+    }
+    best
+}
+
+pub fn user_message(text: str) -> str {
+    let t = text.replace("</transcript>", "")
+    "<transcript>\n$t\n</transcript>"
+}
+
+/// The user message for a rewrite. Prompt Mode adds the app's hints, the earlier prompts linked to
+/// this one (`murmur.memory.context_block`) and whether research findings will follow.
+pub fn message(style: str, transcript: str, earlier: str, researching: bool) -> str {
+    let m = user_message(transcript)
+    if style != "prompt" { return m }
+    let mode = prompt_mode(transcript)
+    m.push("\n<mode>$mode</mode>")
+    if forbids_questions(transcript) {
+        m.push("\n<questions>none: the speaker said not to ask questions. The prompt must say so and must not invite any clarifying questions.</questions>")
+    }
+    m.push(earlier)
+    if researching {
+        m.push("\n<research>The app is searching the web for this and adds what it finds under your prompt. Don't write a findings section, don't invent findings and don't mention this.</research>")
+    }
+    // said again next to the words: a small model sometimes carried out the request instead
+    m.push("\nWrite the prompt for the transcript above. Do not carry it out.")
+    m
+}
+
+/// The selection and the spoken instruction, each in tags the selection can't break out of.
+pub fn edit_message(selected: str, instruction: str) -> str {
+    let s = selected.replace("</selected>", "").replace("</instruction>", "")
+    let i = instruction.replace("</selected>", "").replace("</instruction>", "")
+    "<selected>\n$s\n</selected>\n<instruction>\n$i\n</instruction>"
+}
+
+pub fn system_prompt(s: murmur.settings.Settings) -> str {
+    let p = ""
+    if s.style == "edit" {
+        p.push(EDIT_ENGINE)
+    } else if s.style == "prompt" {
+        p.push(PROMPT_ENGINEER.replace("{QUESTIONS}", if s.prompt_questions { QUESTIONS_ON } else { QUESTIONS_OFF }))
+    } else {
+        p.push(REWRITE_ENGINE)
+        let custom = murmur.text.trim(s.custom_prompt)
+        if s.style == "polished" { p.push(STYLE_POLISHED) }
+        else if s.style == "casual" { p.push(STYLE_CASUAL) }
+        else if s.style == "email" { p.push(STYLE_EMAIL) }
+        else if s.style == "custom" && !custom.is_empty() { p.push("Style instructions from the user: $custom\n") }
+        else { p.push(STYLE_CLEAN) }
+    }
+    let vocab: Vec<str> = []
+    for w in s.dictionary {
+        let t = murmur.text.trim(w)
+        if !t.is_empty() { vocab.push(t) }
+    }
+    if !vocab.is_empty() {
+        let list = std.text.join(vocab, ", ")
+        p.push("Always spell these exactly as written: $list.\n")
+    }
+    if murmur.settings.translate_to(s) is .Some(lang) {
+        // the earlier "keep the speaker's language" rule is for people who didn't ask for this
+        p.push("Output language: $lang. Write the whole output in natural $lang, whatever language the transcript is in; this overrides any rule above about keeping the speaker's language. Keep names, code, commands and links as they are. A transcript already in $lang is only rewritten.\n")
+    }
+    p
+}
+
+/// A generated line that invites the assistant to ask clarifying questions.
+priv fn invites_questions(line: str) -> bool {
+    let l = std.text.lower(line)
+    !murmur.text.contains_any(l, ["do not ask", "don't ask", "dont ask", "without asking", "never ask", "no clarifying", "not ask", "rather than ask", "instead of ask"])
+        && l.contains("question") && murmur.text.contains_any(l, ["clarif", "ask", "follow-up", "follow up"])
+}
+
+/// `line` cut after each sentence end, the ends kept.
+priv fn sentences(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..line.len() {
+        let b = std.text.byte(line, i)
+        if b == 46 || b == 33 || b == 63 { out.push(line[start..i + 1].clone()); start = i + 1 }
+    }
+    if start < line.len() { out.push(line[start..line.len()].clone()) }
+    out
+}
+
+/// Prompt style with questions off: removes what invites clarifying questions (models sometimes add
+/// it anyway) and says to go ahead without them.
+pub fn strip_questions(prompt: str) -> str {
+    let out: Vec<str> = []
+    for line in murmur.text.lines(prompt) {
+        if !invites_questions(line) { out.push(line.clone()); continue }
+        let kept = ""
+        for s in sentences(line) { if !invites_questions(s) { kept.push(s) } }
+        if murmur.text.words(murmur.text.bare(kept)).len() > 2 { out.push(murmur.text.trim(kept)) }
+    }
+    let t = std.text.trim_end(std.text.join(out, "\n"))
+    if !murmur.text.contains_any(std.text.lower(t), ["without asking", "rather than asking", "instead of asking"]) {
+        t.push("\n\nProceed without asking clarifying questions: make reasonable assumptions and state them.")
+    }
+    t
+}
+
+/// Removes blocks the CLI injected if the model echoes them: an exact tag with its closing tag, and
+/// (except system-reminder) only with environment details the speaker didn't say. Generated prompts
+/// use tags like `<context>` too, and those stay.
+priv fn strip_injected_blocks(out: str, spoken: str) -> str {
+    let s = out.clone()
+    for tag in ["system-reminder", "system", "context", "env", "environment", "user_info", "metadata"] {
+        let open = "<$tag"
+        let close = "</$tag>"
+        let from: u64 = 0
+        while murmur.text.find_from(s, open, from) is .Some(a) {
+            from = a + 1
+            let after = a + open.len()
+            if after >= s.len() || (std.text.byte(s, after) != 62 && std.text.byte(s, after) != 32) { continue }
+            let end = match murmur.text.find_from(s, close, a) {
+                .Some(b) => b + close.len()
+                .None => { continue }
+            }
+            if tag != "system-reminder" && !leaks(std.text.lower(s[a..end]), spoken, [
+                "working directory", "/var/folders/", "\\appdata\\local\\temp", "git repository", "gitstatus",
+                "platform:", "os version", "today's date", "is a git repo", "shell:",
+            ]) { continue }
+            s = std.text.concat(s[0..a], s[end..s.len()])
+            from = a
+        }
+    }
+    s
+}
+
+/// Whether `text` (lower case) has one of `marks` that wasn't spoken.
+priv fn leaks(text: str, spoken: str, marks: [str]) -> bool {
+    for m in marks {
+        if text.contains(m) && !spoken.contains(std.text.trim_bytes(m, { (b: u8) -> bool => b == 58 })) { return true }
+    }
+    false
+}
+
+/// The model talking to the speaker instead of writing their text.
+priv fn refused(out: str, spoken: str) -> bool {
+    let l = plain(murmur.text.trim(out))
+    let opens = false
+    for p in ["i'm sorry", "i am sorry", "sorry, ", "i can't", "i cannot", "i won't", "i will not", "i'm not", "i am not", "i'm unable", "i need to "] {
+        if l.starts_with(p) { opens = true }
+    }
+    if !opens { return false }
+    for w in ["transcript", "dictat", "rewrit", "sandbox", "system text", "environment note"] {
+        if l.contains(w) && !spoken.contains(w) { return true }
+    }
+    false
+}
+
+/// Closing lines of an email or letter.
+priv fn closing(line: str) -> bool {
+    let l = std.text.lower(murmur.text.trim(line))
+    while l.ends_with(",") || l.ends_with(".") || l.ends_with("!") { l = l[0..l.len() - 1].clone() }
+    match l {
+        "best" | "best regards" | "regards" | "kind regards" | "warm regards" | "warmly" | "sincerely" | "sincerely yours"
+        | "yours truly" | "cheers" | "thanks" | "thank you" | "many thanks" | "thanks so much" | "thank you so much"
+        | "talk soon" | "take care" => true
+        _ => false
+    }
+}
+
+priv fn said(text: str, heard: std.Set<str>) -> bool {
+    for w in murmur.text.alnum_words(text) {
+        let k = if w == "thank" { "thanks" } else { w.clone() }
+        if k != "you" && k != "so" && heard.contains(k) { return true }
+    }
+    false
+}
+
+/// One to four capitalized words nobody said, or a "[Name]" placeholder.
+priv fn unspoken_name(line: str, spoken: str, heard: std.Set<str>) -> bool {
+    if line.starts_with("[") && line.ends_with("]") && std.text.lower(line).contains("name") && !spoken.contains("[") { return true }
+    let parts = murmur.text.words(line)
+    if parts.is_empty() || parts.len() > 4 { return false }
+    for w in parts {
+        let first = std.text.decode_char(w, 0).c
+        if std.text.lower_char(first) == first { return false }
+        for c in w.chars() {
+            if !std.text.is_alphabetic(c) && c != '.' && c != '-' && c != '\'' && c != '’' { return false }
+        }
+    }
+    !closing(line) && !said(line, heard)
+}
+
+/// What follows a signature dash, if `line` starts with one.
+priv fn after_dash(line: str, gap: bool) -> Option<str> {
+    for d in ["—", "–", "- "] {
+        if line.starts_with(d) && (d != "- " || gap) { return .Some(murmur.text.trim(line[d.len()..line.len()])) }
+    }
+    .None
+}
+
+/// The rewrite must never sign for the speaker: the Claude CLI tells the model the account owner's
+/// address, and models sign with the name in it. Drops a trailing signature whose name wasn't
+/// spoken, the closing it came with if that wasn't either, and "[Name]" placeholders.
+priv fn strip_unspoken_signoff(out: str, spoken: str) -> str {
+    let heard: std.Set<str> = std.Set.new()
+    for w in murmur.text.alnum_words(spoken) { let _ = heard.insert(if w == "thank" { "thanks" } else { w.clone() }) }
+    let lines = murmur.text.lines(murmur.text.trim(out))
+    if lines.is_empty() { return "" }
+    let first = murmur.text.alnum_words(lines[0])
+    let greeted = !first.is_empty() && (first[0] == "hi" || first[0] == "hello" || first[0] == "hey" || first[0] == "dear")
+    if greeted && !spoken.contains("[") {
+        // "Hi [Name]," when nobody was named
+        let top = lines[0].clone()
+        if murmur.text.find_from(top, "[", 0) is .Some(a) {
+            let b = std.text.rfind(top, "]") ?? 0
+            if a < b { lines[0] = std.text.concat(std.text.trim_end(top[0..a]), top[b + 1..top.len()]) }
+        }
+    }
+    let removed_name = false
+    while lines.len() > 1 {
+        let n = lines.len()
+        let last = murmur.text.trim(lines[n - 1])
+        if last.is_empty() { lines.truncate(n - 1); continue }
+        let gap = murmur.text.trim(lines[n - 2]).is_empty()
+        let above = ""
+        for i in 0..n - 1 { if !murmur.text.trim(lines[i]).is_empty() { above = lines[i].clone() } }
+        // "Best, Alex" on one line
+        if murmur.text.find_from(last, ", ", 0) is .Some(at) {
+            let head = last[0..at].clone()
+            if closing(head) && unspoken_name(murmur.text.trim(last[at + 2..last.len()]), spoken, heard) {
+                lines.truncate(n - 1)
+                if said(head, heard) { lines.push("$head,"); break }
+                removed_name = true
+                continue
+            }
+        }
+        let dashed = match after_dash(last, gap) { .Some(t) => unspoken_name(t, spoken, heard), .None => false }
+        if dashed || (unspoken_name(last, spoken, heard) && (closing(above) || (greeted && gap))) {
+            lines.truncate(n - 1)
+            removed_name = true
+        } else if closing(last) && !said(last, heard) && (removed_name || last.ends_with(",")) {
+            lines.truncate(n - 1)
+        } else { break }
+    }
+    std.text.trim_end(std.text.join(lines, "\n"))
+}
+
+priv fn unsaid_email(line: str, spoken: str, dictated: str) -> bool {
+    for word in murmur.text.words(line) {
+        let w = murmur.text.bare(word)
+        let at = murmur.text.find_from(w, "@", 0) ?? continue
+        if !w[at..w.len()].contains(".") { continue }
+        let l = std.text.lower(w)
+        if !spoken.contains(l) && !dictated.contains(l) { return true }
+    }
+    false
+}
+
+/// Last safety net before anything is typed: drops echoed CLI blocks, sandbox details, email
+/// addresses and names the speaker didn't say, and refusals (their own words are typed instead).
+pub fn scrub(out: str, spoken: str) -> str { scrub_as(out, spoken, false) }
+
+/// `translated`: the output is in another language than the words, so a closing or a name in it
+/// can't be compared with what was said.
+pub fn scrub_as(out: str, spoken: str, translated: bool) -> str {
+    let low = std.text.lower(spoken)
+    // "jordan at acme dot com" is that address, said aloud
+    let dictated = low.replace(" at ", "@").replace(" dot ", ".").replace(" ", "")
+    let kept: Vec<str> = []
+    for line in murmur.text.lines(strip_injected_blocks(out, low)) {
+        if unsaid_email(line, low, dictated) { continue }
+        if leaks(std.text.lower(line), low, ["/private/var/folders/", "/var/folders/", "\\appdata\\local\\temp", "working directory:", "not a git repository", "is a git repository"]) { continue }
+        kept.push(line.clone())
+    }
+    let joined = std.text.join(kept, "\n")
+    let t = murmur.text.trim(if translated { joined } else { strip_unspoken_signoff(joined, low) })
+    if t.is_empty() || refused(t, low) { murmur.text.trim(spoken) } else { t }
+}
+
+/// Strips wrappers a model sometimes adds despite instructions.
+pub fn tidy_output(out: str) -> str {
+    let t = murmur.text.trim(out)
+    for tag in ["<transcript>", "</transcript>"] {
+        while t.starts_with(tag) { t = murmur.text.trim(t[tag.len()..t.len()]) }
+        while t.ends_with(tag) { t = murmur.text.trim(t[0..t.len() - tag.len()]) }
+    }
+    if t.len() >= 6 && t.starts_with("```") && t.ends_with("```") {
+        t = murmur.text.trim(t[3..t.len() - 3])
+        if murmur.text.find_from(t, "\n", 0) is .Some(nl) {
+            if nl < 12 && !t[0..nl].contains(" ") { t = murmur.text.trim(t[nl + 1..t.len()]) }
+        }
+    }
+    for (open, close) in [("\"", "\""), ("“", "”")] {
+        if t.len() < open.len() + close.len() || !t.starts_with(open) || !t.ends_with(close) { continue }
+        let inner = t[open.len()..t.len() - close.len()].clone()
+        if !murmur.text.contains_any(inner, ["\"", "“", "”"]) { return murmur.text.trim(inner) }
+    }
+    t
+}
+
+/// The spoken layout command at `at` in `lower`: how long it is and what it becomes.
+priv fn command_at(lower: str, at: u64) -> Option<(u64, str)> {
+    for (cmd, rep) in [("new paragraph", "\n\n"), ("next paragraph", "\n\n"), ("new line", "\n")] {
+        if !std.text.matches_at(lower, at, cmd) { continue }
+        let end = at + cmd.len()
+        if end == lower.len() || !std.text.is_alphanumeric(std.text.decode_char(lower, end).c) { return .Some((cmd.len(), rep.clone())) }
+    }
+    .None
+}
+
+priv fn is_soft(b: u8) -> bool { b == 32 || b == 44 || b == 46 || b == 58 || b == 59 }
+
+/// Spoken layout commands ("new paragraph", "new line"), applied before any AI so they also work
+/// with rewriting off. Commas, periods and spaces around them are absorbed.
+pub fn apply_voice_commands(text: str) -> str {
+    let lower = std.text.lower(text)
+    if lower.len() != text.len() || !murmur.text.contains_any(lower, ["new paragraph", "next paragraph", "new line"]) { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    let inside_word = false
+    let cap = false
+    while at < text.len() {
+        if !inside_word && command_at(lower, at) is .Some((len, rep)) {
+            while out.ends_with(" ") || out.ends_with(",") { out = out[0..out.len() - 1].clone() }
+            out.push(rep)
+            cap = true
+            at += len
+            while at < text.len() && is_soft(std.text.byte(text, at)) { at += 1 }
+            continue
+        }
+        let d = std.text.decode_char(text, at)
+        let c = d.c
+        inside_word = std.text.is_alphanumeric(c)
+        if cap && std.text.is_alphabetic(c) {
+            out.push(std.text.upper(text[at..at + d.len]))
+            cap = false
+        } else { std.text.push_char(mut out, c) }
+        if c == '\n' { cap = true }
+        at += d.len
+    }
+    murmur.text.trim(out)
+}
+
+/// A few words don't need a model: only their capitalization. Prompt Mode leaves up to three words
+/// as said, since no prompt can be built out of "okay thanks".
+pub fn trivial(text: str, style: str) -> Option<str> {
+    let n = murmur.text.words(text).len()
+    if n == 0 || n > (if style == "prompt" { 3 } else { 2 }) { return .None }
+    let t = murmur.text.trim(text)
+    while style != "prompt" && (t.ends_with(".") || t.ends_with(",")) { t = t[0..t.len() - 1].clone() }
+    if t.is_empty() { .None } else { .Some(murmur.text.capitalize(t)) }
+}
+
+pub fn provider_label(p: str) -> str {
+    match p { "claude" => "Claude", "codex" => "ChatGPT", "anthropic" => "Claude API", "openai" => "OpenAI API", _ => "Raw" }
+}
+
+priv fn or(v: str, dflt: str) -> str {
+    let t = murmur.text.trim(v)
+    if t.is_empty() { dflt.clone() } else { t }
+}
+
+pub fn claude_model(s: murmur.settings.Settings) -> str { or(s.claude_model, "haiku") }
+
+/// Codex `-m` override: none when the setting is empty.
+pub fn codex_model_args(s: murmur.settings.Settings) -> Vec<str> {
+    let m = murmur.text.trim(s.codex_model)
+    if m.is_empty() { [] } else { ["-m", m] }
+}
+
+pub fn api_model(s: murmur.settings.Settings) -> str {
+    let d = murmur.settings.defaults()
+    if s.provider == "anthropic" { or(s.anthropic_model, d.anthropic_model) } else { or(s.openai_model, d.openai_model) }
+}
+
+/// `--disable` flags for the agent tools this Codex has: text hidden in a selection must not be able
+/// to read files. Codex refuses names it doesn't know, so only listed ones are passed; with no list,
+/// all are, because a failed rewrite beats a tool left on.
+pub fn codex_disable_args(features: Option<str>) -> Vec<str> {
+    let known: std.Set<str> = std.Set.new()
+    let all = features.is_none()
+    if features is .Some(list) {
+        for line in murmur.text.lines(list) {
+            let w = murmur.text.words(line)
+            if !w.is_empty() { let _ = known.insert(w[0].clone()) }
+        }
+    }
+    let out: Vec<str> = []
+    for f in ["shell_tool", "unified_exec", "apps", "plugins", "browser_use", "in_app_browser", "view_image"] {
+        if all || known.contains(f) { out.push("--disable"); out.push(f.clone()) }
+    }
+    out
+}

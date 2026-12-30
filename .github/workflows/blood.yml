@@ -1,0 +1,143 @@
+name: Blood app
+
+# Murmur Blood: the Mac app written in Blood (blood/). Tested on every change to it. Run by hand with
+# a tag such as blood-v0.10.0, it also puts the signed disk image into a draft pre-release: draft, so
+# nobody sees it before you publish; pre-release, so it never becomes the "latest" release that
+# installed Murmurs (the Rust app) update themselves to.
+on:
+  push:
+    branches: [main]
+    paths: ["blood/**", "ui/**", ".github/workflows/blood.yml"]
+  pull_request:
+    paths: ["blood/**", "ui/**", ".github/workflows/blood.yml"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release to attach the disk image to, e.g. blood-v0.10.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BLOOD: 0.0.27
+  BLOOD_SHA256: cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a
+  # the crate the Rust app builds whisper.cpp from; same checksum as in Cargo.lock
+  WHISPER_SHA256: 6986c0fe081241d391f09b9a071fbcbb59720c3563628c3c829057cf69f2a56f
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  app:
+    name: Test and bundle (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check the version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          grep -qx "pub const VERSION: str = \"${TAG#blood-v}\"" blood/app/commands.blood || { echo "::error::the app's version isn't $TAG"; exit 1; }
+      - name: Blood (pinned)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o blood.tgz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-macos-arm64.tar.gz"
+          echo "$BLOOD_SHA256  blood.tgz" | shasum -a 256 -c
+          mkdir -p blood-toolchain && tar xzf blood.tgz -C blood-toolchain
+          echo "$RUNNER_TEMP/blood-toolchain" >> "$GITHUB_PATH"
+      - name: whisper.cpp (pinned)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/whisper.tgz" https://static.crates.io/crates/whisper-rs-sys/whisper-rs-sys-0.15.0.crate
+          echo "$WHISPER_SHA256  $RUNNER_TEMP/whisper.tgz" | shasum -a 256 -c
+          tar xzf "$RUNNER_TEMP/whisper.tgz" -C "$RUNNER_TEMP"
+          blood/whisper/build-whisper.sh "$RUNNER_TEMP/whisper-rs-sys-0.15.0/whisper.cpp"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: src-tauri/resources
+          key: speech-model-${{ runner.os }}-${{ hashFiles('scripts/fetch-model.sh') }}
+      - name: Bundled speech model
+        run: bash scripts/fetch-model.sh
+      - name: Tests
+        working-directory: blood
+        run: |
+          blood test core
+          blood test store
+          blood check app
+      - name: Speech
+        working-directory: blood
+        run: |
+          mkdir -p target
+          blood build transcribe --release -o target/murmur-transcribe
+          say -o clip.aiff "Can we move the meeting to Wednesday, because the client asked for more time."
+          afconvert -f WAVE -d LEI16@16000 -c 1 clip.aiff clip.wav
+          target/murmur-transcribe ../src-tauri/resources/ggml-small.en-q5_1.bin clip.wav | tee heard.txt
+          grep -qi "wednesday" heard.txt
+      # the certificate every Murmur release is signed with: permissions survive updates
+      - name: Signing certificate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OWN_P12: ${{ secrets.MURMUR_SIGNING_P12 }}
+          OWN_PW: ${{ secrets.MURMUR_SIGNING_P12_PASSWORD }}
+        run: |
+          [ -n "$OWN_P12" ] || { echo "::error::no signing certificate"; exit 1; }
+          KC="$RUNNER_TEMP/murmur-signing.keychain-db"
+          KC_PW="$(openssl rand -hex 16)"
+          echo "$OWN_P12" | base64 --decode > "$RUNNER_TEMP/murmur.p12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$RUNNER_TEMP/murmur.p12" -k "$KC" -P "$OWN_PW" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          openssl pkcs12 -in "$RUNNER_TEMP/murmur.p12" -passin pass:"$OWN_PW" -nokeys -legacy -out "$RUNNER_TEMP/murmur.pem" 2>/dev/null \
+            || openssl pkcs12 -in "$RUNNER_TEMP/murmur.p12" -passin pass:"$OWN_PW" -nokeys -out "$RUNNER_TEMP/murmur.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$KC" "$RUNNER_TEMP/murmur.pem"
+          rm -f "$RUNNER_TEMP/murmur.p12"
+          echo "MURMUR_SIGN=Murmur Code Signing" >> "$GITHUB_ENV"
+      - name: Bundle
+        run: blood/app/bundle.sh --dmg
+      - name: Check the signature
+        run: |
+          APP="blood/target/Murmur Blood.app"
+          codesign --verify --strict "$APP"
+          codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q "com.apple.security.device.audio-input" \
+            || { echo "::error::missing the audio-input entitlement"; exit 1; }
+          if [ -n "${MURMUR_SIGN:-}" ]; then
+            codesign -dvv "$APP" 2>&1 | grep -q "Authority=Murmur Code Signing" || { echo "::error::wrong certificate"; exit 1; }
+          fi
+      - name: Keep the disk image for the release job
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmg
+          path: blood/target/murmur-blood-*.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # its own job: only this one may write to the repository, and it runs nothing that was downloaded
+  draft:
+    name: Draft pre-release
+    needs: app
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dmg
+          path: dmg
+      - name: Draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          [ "$state" != false ] || { echo "::error::$TAG is already published"; exit 1; }
+          if [ "$state" = none ]; then
+            gh release create "$TAG" --draft --prerelease --latest=false --target "$GITHUB_SHA" --title "Murmur Blood ${TAG#blood-v}" --notes-file blood/RELEASE.md
+          fi
+          gh release upload "$TAG" dmg/murmur-blood-*.dmg --clobber

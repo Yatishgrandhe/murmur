@@ -1,0 +1,76 @@
+namespace murmur_store
+
+priv fn item(raw: str) -> murmur.settings.HistoryItem {
+    murmur.settings.HistoryItem { ts: 1, raw: raw.clone(), text: raw.clone(), provider: "off", seconds: 1.0, ms: 2 }
+}
+
+test "settings and history survive a round trip privately" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(t)
+        let dir = t.join("Murmur")?
+        let s = murmur.settings.defaults()
+        s.provider = "off"
+        save_settings(dir, s)?
+        std.test.assert_eq("provider", load_settings(dir).provider, "off")
+        save_history(dir, [item("one \"two\"\n👋")])?
+        std.test.assert_eq("raw", load_history(dir)[0].raw, "one \"two\"\n👋")
+        assert std.sys.Fs.stat("$dir/history.json")?.mode & 0o777 == 0o600
+        assert !std.sys.Fs.exists("$dir/history.json.tmp")?
+    }
+}
+
+test "a save that cannot finish leaves the old file whole" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(t)
+        let dir = t.path()
+        save_history(dir, [item("first")])?
+        std.sys.Fs.make_dir_all("$dir/history.json.tmp")?
+        assert (try save_history(dir, [item("second")])).is_err()
+        std.test.assert_eq("kept", load_history(dir)[0].raw, "first")
+        std.sys.Fs.remove_tree("$dir/history.json.tmp")?
+        save_history(dir, [item("second")])?
+        std.test.assert_eq("saved", load_history(dir)[0].raw, "second")
+    }
+}
+
+test "an unreadable file is kept, not overwritten" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(t)
+        let dir = t.path()
+        write_private("$dir/history.json", "[{\"ts\": 1, \"raw\": \"words I said")?
+        assert load_history(dir).is_empty()
+        save_history(dir, [item("new")])?
+        assert std.sys.Fs.read_text("$dir/history.unreadable")?.contains("words I said")
+        // a missing or blank file has nothing to keep
+        assert load_settings(dir).provider == "claude"
+        write_private("$dir/settings.json", "  \n")?
+        assert load_settings(dir).provider == "claude" && !std.sys.Fs.exists("$dir/settings.unreadable")?
+    }
+}
+
+test "a crashed take is found again and old ones are dropped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(t)
+        let dir = t.path()
+        let audio = Vec.filled<f32>(1000, 0.1)
+        for i in 1u64..7 { failed(stash(dir, i, 0, audio)?) }
+        let running = stash(dir, 9, 0, audio)?
+        // a take still being processed is never a leftover, only at the next start
+        assert leftovers(dir, []).len() == MAX_FAILED && std.sys.Fs.exists(running)?
+        adopt(dir)
+        let left = leftovers(dir, [])
+        let newest = "$dir/failed-0000000000009-0.wav"
+        assert left.len() == MAX_FAILED && left[4] == newest
+        assert !std.sys.Fs.exists("$dir/failed-0000000000001-0.wav")?
+        // one whose words are in History already isn't transcribed a second time, nor deleted
+        assert leftovers(dir, [newest.clone()]).len() == 4 && std.sys.Fs.exists(newest)?
+        assert (read_take(newest) ?? []).len() == 1000
+        assert read_take("$dir/none.wav").is_none()
+        forget(dir)
+        assert leftovers(dir, []).is_empty()
+    }
+}

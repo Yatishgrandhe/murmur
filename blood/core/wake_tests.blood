@@ -1,0 +1,174 @@
+namespace murmur.wake
+
+/// "(none)" when the phrase didn't open the transcript.
+fn wakes(t: str) -> str { match_wake(t, "Hey Murmur") ?? "(none)" }
+
+test "matches plain and misheard" {
+    for t in ["Hey Murmur.", "hey murmur", "HEY MURMUR!", "Hey, Mermer!", "Hey, mermer", "Hey, Mermer.", "Hey Murmer", "Hey Mermur", "Hey Murmurs", "Hey Merma", "Hey Mermaid", "Hey Myrmur", "Hay Murmur", "Hi Murmur", "Okay Murmur", "OK, Murmur.", "A murmur.", "Hey there, Murmur", "\"Hey Murmur...\"", "Hey Murmur…", "Hey Murmur's"] {
+        std.test.assert_eq(t, wakes(t), "")
+    }
+}
+
+test "matches split and joined name" {
+    for t in ["Hey, Mer Mer.", "Hey mur-mur", "Heymurmur", "Hey-Murmur", "Hamurmur", "Okaymurmur"] { std.test.assert_eq(t, wakes(t), "") }
+    assert wakes("Hey Mur mur, open notes") == "open notes"
+    assert wakes("Heymurmur open notes") == "open notes"
+}
+
+test "skips leading filler" {
+    assert wakes("Um, hey Murmur") == ""
+    assert wakes("Oh hey Murmur, what's next?") == "what's next?"
+    assert wakes("So, hey Murmur") == ""
+    assert wakes("Um, uh, hey Murmur") == ""
+    assert wakes("Um uh so hey Murmur") == "(none)"
+    assert wakes("Then hey Murmur") == "(none)"
+}
+
+test "returns the command" {
+    assert wakes("Hey Murmur, tell John I'm running late.") == "tell John I'm running late."
+    assert wakes("hey mermer send the report") == "send the report"
+    assert wakes("Hey Mermaid, New Note: Buy milk!") == "New Note: Buy milk!"
+}
+
+test "ignores other speech" {
+    for t in ["I heard a murmur in the hall", "Hey Maria", "Thank you.", "murmurs of the crowd were loud", "Hello there", "Hey mom", "Hey man", "Hey Mike", "Hey Siri", "Hey Mark", "hamburger", "Hey, remember the milk", "Hey number nine", "Hey Murmuring", "Hey Mark, more coffee", "Murmur", "", "...", "Hey farmer", "Hey, warmer today", "Hey Barma", "I'm a mermaid"] {
+        std.test.assert_eq(t, wakes(t), "(none)")
+    }
+    assert wakes("I'm hey Murmur") == ""
+}
+
+test "second opinion" {
+    for t in ["Hey, murmur.", "Hey mama!", "Hey, rumor, what is on today?", "Hey remember, open my notes.", "Um, hey, Murr.", "Okay, remember."] {
+        std.test.assert_eq(t, confirm_wake(t, "Hey Murmur"), true)
+    }
+    for t in ["Hey Marvin", "Hey Mona", "Hey mom.", "A. Farmer.", "Hey Merlin.", "Hey, Mary.", "Hey Murphy!", "See you next time.", "remember the milk", ""] {
+        std.test.assert_eq(t, confirm_wake(t, "Hey Murmur"), false)
+    }
+    assert confirm_wake("Hey Travis", "Hey Jarvis")
+}
+
+fn stripped(t: str) -> str { strip_wake(t, "Hey Murmur") }
+
+test "strips the phrase from a take" {
+    assert stripped("Hey Murmur, write an email to John.") == "Write an email to John."
+    assert stripped("Um, hey Mermer. tell Sam I'm late, OK?") == "Tell Sam I'm late, OK?"
+    assert stripped("Hey Murmur... \"Quoted\" first") == "\"Quoted\" first"
+    assert stripped("Hey Murmur, $$5 is owed") == "$$5 is owed"
+    assert stripped("Hey Murmur, écrire") == "Écrire"
+    assert stripped("Hey Murmur.\nLine one.\nLine two.") == "Line one.\nLine two."
+    assert stripped("Hey Murmur.") == ""
+    assert stripped("write hey Murmur down") == "write hey Murmur down"
+    assert stripped("  as it was  ") == "  as it was  "
+}
+
+test "custom phrase" {
+    assert (match_wake("Hey Jarvis, open notes", "Hey Jarvis") ?? "(none)") == "open notes"
+    assert (match_wake("Hi Jarvis.", "Hey Jarvis") ?? "(none)") == ""
+    assert (match_wake("Computer, new note", "Computer") ?? "(none)") == "new note"
+    assert match_wake("Hey Maria", "Hey Jarvis").is_none()
+    assert match_wake("Hey Jarvis", "").is_none()
+}
+
+/// Appends `n` samples: 0 quiet, 1 speech with dips between syllables, 2 an unbroken tone.
+fn add(mut x: Vec<f32>, kind: u64, n: u64) {
+    for i in 0..n {
+        let dip = kind == 1 && i % (RATE / 2) >= RATE * 2 / 5
+        x.push(if kind == 0 || dip { 0.0005 } else { 0.05 * std.f32.sin(i.to_f32() * 0.07) })
+    }
+}
+
+/// Feeds mic-sized chunks; for each clip, the samples fed so far and the clip.
+fn feed(mut s: Segmenter, x: [f32]) -> Vec<(u64, Vec<f32>)> {
+    let out: Vec<(u64, Vec<f32>)> = []
+    let at: u64 = 0
+    while at < x.len() {
+        let end = std.num.min(at + 528, x.len())
+        for c in s.push(x[at..end]) { out.push((end, c.clone())) }
+        at = end
+    }
+    out
+}
+
+fn near(n: u64, secs: f32) -> bool { std.f32.abs(n.to_f32() / RATE.to_f32() - secs) < 0.1 }
+
+test "segmenter checks at a short pause" {
+    let x: Vec<f32> = []
+    add(mut x, 0, 16000); add(mut x, 1, 12800); add(mut x, 0, 32000)
+    let s = Segmenter.new()
+    let got = feed(mut s, x)
+    assert got.len() == 1
+    assert near(got[0].0, 2.15) && near(got[0].1.len(), 1.45)
+}
+
+test "segmenter checks while still talking and the clip is everything so far" {
+    let x: Vec<f32> = []
+    add(mut x, 0, 16000); add(mut x, 1, 80000)
+    let s = Segmenter.new()
+    let got = feed(mut s, x)
+    assert got.len() == 1 && near(got[0].0, 3.0)
+    let from = got[0].0 - got[0].1.len()
+    for i in 0..got[0].1.len() { assert got[0].1[i] == x[from + i] }
+}
+
+test "segmenter checks an utterance at most twice" {
+    let x: Vec<f32> = []
+    add(mut x, 0, 16000)
+    for _i in 0..3u64 { add(mut x, 1, 6400); add(mut x, 0, 8000) }
+    add(mut x, 1, 16000); add(mut x, 0, 32000)
+    let s = Segmenter.new()
+    let got = feed(mut s, x)
+    assert got.len() == 2 && got[1].1.len() > got[0].1.len() + RATE / 2
+}
+
+test "segmenter ignores speech that never pauses then listens again" {
+    let s = Segmenter.new()
+    let x: Vec<f32> = []
+    add(mut x, 0, 16000); add(mut x, 1, 480000)
+    assert feed(mut s, x).len() == 1
+    let y: Vec<f32> = []
+    add(mut y, 0, 16000); add(mut y, 1, 12800); add(mut y, 0, 16000)
+    assert feed(mut s, y).len() == 1
+}
+
+test "segmenter reset starts over" {
+    let s = Segmenter.new()
+    let x: Vec<f32> = []
+    add(mut x, 0, 16000); add(mut x, 1, 16000)
+    let _ = feed(mut s, x)
+    s.reset()
+    let y: Vec<f32> = []
+    add(mut y, 0, 16000); add(mut y, 1, 12800); add(mut y, 0, 16000)
+    let got = feed(mut s, y)
+    assert got.len() == 1 && got[0].1.len() < 25600
+}
+
+test "segmenter finds an utterance and ignores a click" {
+    let s = Segmenter.new()
+    let quiet = Vec.filled<f32>(RATE, 0.0005)
+    let speech: Vec<f32> = []
+    add(mut speech, 2, RATE)
+    assert s.push(quiet).is_empty() && s.push(speech).is_empty()
+    let got = s.push(quiet)
+    assert got.len() == 1 && got[0].len() >= RATE && got[0].len() < RATE * 2 + PRE_ROLL
+    let click = Vec.filled<f32>(RATE, 0.0005)
+    for i in 100..400u64 { click[i] = 0.3 }
+    assert s.push(click).is_empty() && s.push(quiet).is_empty()
+}
+
+fn room(n: u64) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for i in 0..n { x.push(if (i * 7919) % 3 == 0 { 0.012 } else { -0.009 }) }
+    x
+}
+
+test "segmenter handles a noisy room after mic start" {
+    let s = Segmenter.new()
+    let speech: Vec<f32> = []
+    for i in 0..RATE { speech.push(0.08 * std.f32.sin(i.to_f32() * 0.07)) }
+    let n = s.push(Vec.filled<f32>(RATE / 5, 0.0)).len() + s.push(room(RATE * 2)).len()
+    let a = s.push(speech)
+    let b = s.push(room(RATE * 10))
+    assert n + a.len() + b.len() == 1
+    for c in a { assert c.len() < RATE * 2 + PRE_ROLL }
+    for c in b { assert c.len() < RATE * 2 + PRE_ROLL }
+}

@@ -1,0 +1,32 @@
+/// murmur-transcribe MODEL FILE.wav...: prints what was said in each file.
+namespace murmur_transcribe
+
+priv const MAX_WAV: u64 = 512 * 1024 * 1024
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { murmur_whisper.WhisperSys, murmur_whisper.Whisper } { transcribe_files() }
+}
+
+priv fn transcribe_files() -> u8 needs { murmur_whisper.WhisperSys, murmur.transcribe.Recognizer, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: murmur-transcribe MODEL FILE.wav...")
+        return 2
+    }
+    defer murmur_whisper.unload()
+    try { murmur_whisper.load(args[0], true)? } catch { e => { std.sys.Stdio.eprintln(e.message); return 1 } }
+    let code: u8 = 0
+    for i in 1..args.len() {
+        let path = args[i].clone()
+        let t = std.perf.now_ns()
+        try {
+            let bytes = std.sys.Fs.read_regular_bounded(path, MAX_WAV)?
+            let wav = murmur.audio.read_wav(bytes)?
+            let text = murmur.transcribe.transcribe(murmur.audio.resample_to_16k(wav.samples, wav.rate), [], murmur.transcribe.DICTATION)?
+            std.sys.Stdio.write_out("$text\n")?
+            let ms = (std.perf.now_ns() - t) / 1000000
+            std.sys.Stdio.eprintln("$path: $ms ms")
+        } catch { _ => { std.sys.Stdio.eprintln("$path: couldn't be transcribed"); code = 1 } }
+    }
+    code
+}

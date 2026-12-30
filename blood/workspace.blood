@@ -1,0 +1,1 @@
+Workspace { members: ["core", "whisper", "store", "app", "transcribe"], toolchain: "0.0.27" }

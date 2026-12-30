@@ -1,0 +1,19 @@
+/// The speech model (whisper.cpp, linked statically).
+/// Run build-whisper.sh once first: it fills vendor/.
+Package {
+    name: "murmur_whisper"
+    version: "0.9.0"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "murmur", caps: [] }]
+    ffi: Ffi {
+        symbols: ["murmur_whisper_*"]
+        common: Link { include_dirs: ["vendor/include"] }
+        macos: Link {
+            c_sources: ["native/shim.c"]
+            c_flags: ["-std=c17", "-Wall", "-Wextra", "-Werror"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["whisper", "ggml", "ggml-cpu", "ggml-blas", "ggml-metal", "ggml-base", "c++"]
+            frameworks: ["Accelerate", "Foundation", "Metal", "MetalKit"]
+        }
+    }
+}

@@ -1,0 +1,81 @@
+/// Speech-to-text with a ChatGPT plan, through the login the official Codex app saved. Only what can
+/// be decided without files or network. Port of src-tauri/src/chatgpt_stt.rs.
+namespace murmur.chatgpt
+
+pub const ENDPOINT: str = "https://chatgpt.com/backend-api/transcribe"
+
+pub struct Login {
+    pub token: str
+    pub account: str
+    /// When the access token expires, in unix seconds; 0 when it couldn't be read.
+    pub exp: u64
+}
+
+@derive(Show)
+pub struct Failed { pub message: str }
+
+@derive(std.Json) struct Tokens { access_token: Option<str> = .None, account_id: Option<str> = .None }
+@derive(std.Json) struct Auth { tokens: Option<Tokens> = .None }
+@derive(std.Json) struct Claims { exp: Option<u64> = .None }
+
+/// Codex's auth.json.
+pub fn read_login(json: str) -> Login fails { Failed } {
+    let a = try { std.json.decode<Auth>(json)? } catch { std.json.Bad { .. } => { fail Failed { message: "Codex's login file couldn't be read. Sign in to Codex again." } } }
+    let t = a.tokens ?? Tokens {}
+    let token = t.access_token ?? ""
+    if token.is_empty() { fail Failed { message: "Codex is signed in with an API key, not ChatGPT. Sign in with ChatGPT (codex login) to use your plan for speech." } }
+    // it goes into a header: nothing that could start another one
+    for i in 0..token.len() { if std.text.byte(token, i) <= 32 || std.text.byte(token, i) >= 127 { fail Failed { message: "Codex's login file couldn't be read. Sign in to Codex again." } } }
+    let exp = jwt_exp(token) ?? 0
+    let account = t.account_id ?? ""
+    Login { token, account, exp }
+}
+
+priv fn b64url(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i).to_u32()
+        let v: u32 = if c >= 65 && c <= 90 { c - 65 } else if c >= 97 && c <= 122 { c - 71 } else if c >= 48 && c <= 57 { c + 4 } else if c == 45 || c == 43 { 62 } else if c == 95 || c == 47 { 63 } else if c == 61 { break } else { return .None }
+        buf = (buf << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((buf >> bits).to_u8())
+            buf = buf & ((1u32 << bits) - 1)
+        }
+    }
+    .Some(out)
+}
+
+/// The `exp` claim of a JWT. Not verified: it only decides when to let Codex refresh.
+pub fn jwt_exp(jwt: str) -> Option<u64> {
+    let parts = jwt.split(".")
+    if parts.len() < 2 { return .None }
+    let bytes = match b64url(parts[1]) { .Some(b) => b, .None => { return .None } }
+    try { std.json.decode<Claims>(std.text.from_utf8_lossy(bytes))?.exp } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn stale(l: Login, now_s: u64, margin: u64) -> bool { l.exp != 0 && l.exp <= now_s + margin }
+
+/// A refusal, in words for the person.
+pub fn friendly(code: i64, body: str) -> str {
+    let v = try { std.json.decode<std.json.Value>(body)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let detail = if (v.get("detail") ?? std.json.Value.Null) is .Str { value } { murmur.text.first_chars(value, 140) } else { "" }
+    let said = if detail.is_empty() { "" } else { " ($detail)" }
+    if code == 401 { return "Your ChatGPT sign-in expired. Sign in to Codex again in Murmur › AI." }
+    if code == 403 { return "ChatGPT refused the request$said. Your plan may not include it." }
+    if code == 404 || code == 405 || code == 410 { return "ChatGPT's transcription service moved. Switch Voice to Built-in or OpenAI API until Murmur is updated." }
+    if code == 429 { return "ChatGPT's speech limit was reached. Try again in a bit." }
+    if code >= 500 && code <= 599 { return "ChatGPT is busy. Try again in a moment." }
+    "ChatGPT speech error $code$said"
+}
+
+@derive(std.Json) struct Heard { text: Option<str> = .None }
+
+/// The words in a good reply.
+pub fn heard(body: str) -> str { try { std.json.decode<Heard>(body)?.text ?? "" } catch { std.json.Bad { .. } => "" } }
+
+/// Problems that may be over in a moment, where the Mac's own recognizer steps in.
+pub fn is_transient(e: str) -> bool { e.starts_with("Network") || murmur.text.contains_any(e, ["busy", "timed out", "limit was reached"]) }

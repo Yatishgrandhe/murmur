@@ -1,0 +1,20 @@
+/// Murmur Blood for macOS 15+ on Apple Silicon. bundle.sh makes the .app and .dmg.
+Package {
+    name: "murmur_app"
+    version: "0.10.0"
+    entry: "murmur_app.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "murmur", caps: [] }
+        Dep { name: "murmur_store", caps: [.Fs] }
+        Dep { name: "murmur_whisper", caps: [.Env, .Fs, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["murmur_mac_*"]
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations", "-Werror"]
+            frameworks: ["AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "Carbon", "CoreAudio", "Foundation", "Security", "ServiceManagement", "Speech", "WebKit"]
+        }
+    }
+}

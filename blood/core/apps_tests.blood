@@ -1,0 +1,81 @@
+namespace murmur.apps
+
+priv fn app(id: str, host: str) -> Front { Front { id: id.clone(), host: host.clone() } }
+priv fn ctx(id: str, host: str) -> str { context_of(app(id, host)) ?? "" }
+
+test "apps and sites have contexts" {
+    std.test.assert_eq("slack", ctx("com.tinyspeck.slackmacgap", ""), "chat")
+    std.test.assert_eq("case", ctx("COM.APPLE.MAIL", ""), "email")
+    std.test.assert_eq("prefix", ctx("com.jetbrains.intellij", ""), "code")
+    std.test.assert_eq("gmail", ctx("com.google.Chrome", "mail.google.com"), "email")
+    std.test.assert_eq("subdomain", ctx("com.apple.Safari", "acme.slack.com"), "chat")
+    std.test.assert_eq("lookalike", ctx("com.apple.Safari", "notslack.com"), "")
+    std.test.assert_eq("unknown", ctx("com.example.Unknown", ""), "")
+    std.test.assert_eq("itself", ctx("app.murmur.dictation", ""), "")
+    std.test.assert_eq("pwa", ctx("com.google.Chrome.app.abc", "claude.ai"), "ai")
+}
+
+test "hosts come out of addresses alone" {
+    std.test.assert_eq("full", host_of_url("https://user@Mail.Google.com:443/mail/u/0?x#y"), "mail.google.com")
+    std.test.assert_eq("www", host_of_url("http://www.Example.com."), "example.com")
+    for bad in ["file:///etc/passwd", "about:blank", "https://", "https://[::1]/", "https://ex ample.com", "", "https://é.com"] { std.test.assert_eq("bad", host_of_url(bad), "") }
+    std.test.assert_eq("bare", host_of_address("mail.google.com/mail/u/0"), "mail.google.com")
+    std.test.assert_eq("search", host_of_address("weather tomorrow"), "")
+    std.test.assert_eq("word", host_of_address("weather"), "")
+}
+
+test "titles show an assistant at work" {
+    let term = "com.apple.Terminal"
+    for t in ["✳ Fix the build", "me — claude — 80×24", "claude --resume", "x (codex)", "⠂ aider"] { assert title_shows_assistant(term, t) }
+    for t in ["me — vim claude.md", "claude notes.txt — less", "", "zsh"] { assert !title_shows_assistant(term, t) }
+    assert title_shows_assistant("com.microsoft.VSCode", "Claude Code — murmur") && !title_shows_assistant("com.microsoft.VSCode", "claude — murmur")
+}
+
+test "each context picks its style" {
+    let s = murmur.settings.defaults()
+    std.test.assert_eq("chat", style_for(s, app("com.tinyspeck.slackmacgap", "")), "casual")
+    std.test.assert_eq("main", style_for(s, app("com.apple.Notes", "")), "clean")
+    let mail = app("com.apple.mail", "")
+    std.test.assert_eq("mail", style_for(s, mail), "email")
+    mail.single_line = true
+    std.test.assert_eq("subject", style_for(s, mail), "clean")
+    let _ = s.context_styles.insert("chat", "custom")
+    std.test.assert_eq("no custom prompt", style_for(s, app("com.tinyspeck.slackmacgap", "")), "clean")
+    s.app_styles = false
+    std.test.assert_eq("off", style_for(s, app("com.tinyspeck.slackmacgap", "")), "clean")
+}
+
+test "an unknown app is judged by what it opens" {
+    let f = Front { id: "com.example.x", schemes: ["MAILTO"] }
+    std.test.assert_eq("mail", context_of(f) ?? "", "email")
+    f.schemes = ["https", "mailto"]
+    assert context_of(f).is_none()
+    f.category = "public.app-category.developer-tools"
+    std.test.assert_eq("tools", context_of(f) ?? "", "code")
+}
+
+priv fn el(kind: str, role: str, editable: i64, settable: bool) -> bool {
+    can_type(Focus { state: "element", role: role.clone(), editable, selection_settable: settable, app: kind.clone() })
+}
+
+test "nowhere to type only when certain" {
+    for kind in ["finder", "web", "native"] {
+        assert el(kind, "AXTextArea", -1, false) && el(kind, "AXGroup", 1, false) && el(kind, "AXWebArea", -1, true)
+        assert can_type(Focus { app: kind.clone() })
+    }
+    assert !el("finder", "AXList", -1, false) && !el("native", "AXButton", -1, false) && el("web", "AXButton", -1, false)
+    assert el("native", "AXTable", -1, false) && !el("native", "AXTextField", 0, false) && el("web", "AXTextField", 0, false)
+    assert !can_type(Focus { state: "nothing", app: "finder" }) && can_type(Focus { state: "nothing" })
+}
+
+test "the pill names the target" {
+    std.test.assert_eq("mail", target_label(Front { id: "com.apple.mail", name: "Mail" }, "email") ?? "", "Email · Mail")
+    std.test.assert_eq("edit", target_label(Front { id: "com.apple.mail", name: "Mail" }, "edit") ?? "", "Editing · Mail")
+    assert target_label(Front {}, "clean").is_none()
+}
+
+test "any title or address is survivable" (seed: u64, mut random: std.Tape) {
+    let s = murmur.text.scrap(mut random, ["claude", "://", "https", "@", ":", "/", " - ", "✳", "—", ".", "é", "(", ")", " ", "www.", "\n"])
+    let _ = title_shows_assistant("com.apple.Terminal", s)
+    let _ = host_of_address(s)
+}

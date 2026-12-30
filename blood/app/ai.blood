@@ -1,0 +1,263 @@
+/// The rewriters and the web search: the official `claude` and `codex` command-line apps the person
+/// signed in to, or a web API with their own key. Port of src-tauri/src/{llm,research,cli}.rs.
+namespace murmur_app
+
+/// Everything a child prints is kept until it ends, up to this much.
+priv const MAX_OUT: u64 = 32 * 1024 * 1024
+priv const API_MAX_TOKENS: u64 = 16000
+
+pub fn find_program(a: App, name: str) -> str needs { MacSys } { call(Cmd { op: "find", text: name.clone(), argv: a.places.dirs.clone() }).text }
+
+/// The environment and folder for a command-line app: the login shell's PATH, and an empty folder of
+/// our own (Claude Code reads through its working folder when it starts).
+pub fn App.run_program(a: App, id: u64, argv: Vec<str>, env: Vec<str>) -> str needs { MacSys } {
+    let e = env.clone()
+    e.push("PATH=${std.text.join(a.places.dirs, ":")}")
+    call(Cmd { op: "spawn", id, argv: argv.clone(), env: e, path: "${a.places.tmp}/empty" }).error
+}
+
+priv fn claude_args(bin: str, model: str, prompt_file: str, search: bool) -> Vec<str> {
+    // Thinking off (it made a 2 s rewrite take 6 to 40 s), no tools, none of the person's own settings;
+    // stream-json input keeps it waiting for the words
+    let v: Vec<str> = [bin.clone(), "-p", "--model", model.clone(), "--settings", "{\"alwaysThinkingEnabled\":false}", "--tools", if search { "WebSearch" } else { "" }]
+    if search { v.push("--allowedTools"); v.push("WebSearch") }
+    let rest: Vec<str> = ["--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--effort", "low", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--system-prompt-file", prompt_file.clone()]
+    v.append_move(rest)
+    v
+}
+
+pub fn App.codex_args(a: App, bin: str, s: murmur.settings.Settings, out_file: str, search: bool) -> Vec<str> {
+    let v: Vec<str> = [bin.clone(), "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--color", "never", "--json", "-c", "model_reasoning_effort=low"]
+    // the text can be someone else's: with a shell or file access, instructions hidden in it could read
+    // the person's files into the answer
+    v.append_move(murmur.rewrite.codex_disable_args(a.codex_features))
+    let rest: Vec<str> = ["-c", if search { "web_search=\"live\"" } else { "web_search=\"disabled\"" }, "--ignore-user-config", "--ignore-rules", "-o", out_file.clone()]
+    v.append_move(rest)
+    v.append_move(murmur.rewrite.codex_model_args(s))
+    v.push("-")
+    v
+}
+
+/// The one line Claude Code reads.
+priv fn claude_input(message: str) -> str { "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${j(message)}}}\n" }
+
+/// Gets the rewriter ready while the person talks. 0: no AI is set up.
+pub fn App.start_ai(mut a: App, move s: murmur.settings.Settings, for_what: AiUse, owner: u64) -> u64 needs { MacSys, std.sys.Fs } fails { murmur.reply.Failed } {
+    if s.provider == "off" { return 0 }
+    let id = a.id()
+    let system = murmur.rewrite.system_prompt(s)
+    let ai = Ai { id, for_what, owner, provider: s.provider.clone(), model: "", system, limit_ms: murmur.rewrite.timeout_ms(s.style), started: now() }
+    let failed = ""
+    if s.provider == "claude" {
+        let bin = find_program(a, "claude")
+        if bin.is_empty() { fail murmur.reply.Failed { message: "Claude Code isn't installed. Open Murmur › AI to set it up." } }
+        ai.file = "${a.places.tmp}/prompt-$id.txt"
+        try { murmur_store.write_private(ai.file, ai.system)? } catch { std.sys.IoError { .. } => { fail murmur.reply.Failed { message: "Couldn't write a temporary file." } } }
+        failed = a.run_program(id, claude_args(bin, murmur.rewrite.claude_model(s), ai.file, false), ["MAX_THINKING_TOKENS=0"])
+    } else if s.provider == "codex" {
+        let bin = find_program(a, "codex")
+        if bin.is_empty() { fail murmur.reply.Failed { message: "Codex (ChatGPT) isn't installed. Open Murmur › AI to set it up." } }
+        ai.file = "${a.places.tmp}/codex-$id.txt"
+        failed = a.run_program(id, a.codex_args(bin, s, ai.file, false), [])
+    } else { ai.model = murmur.rewrite.api_model(s) }
+    if !failed.is_empty() {
+        remove_file(ai.file)
+        fail murmur.reply.Failed { message: "Couldn't start the AI helper: $failed" }
+    }
+    a.ais.push(ai)
+    id
+}
+
+pub fn App.ai_at(a: App, id: u64) -> Option<u64> { for i in 0..a.ais.len() { if a.ais[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Sends `message`; the answer comes back through `answered`.
+pub fn App.ask_ai(mut a: App, id: u64, message: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.ai_at(id) else { return }
+    a.ais[i].sent = now()
+    a.after(a.ais[i].limit_ms, .AiLimit, id)
+    if a.ais[i].provider == "claude" { let _ = call(Cmd { op: "write", id, text: claude_input(message) }) }
+    else if a.ais[i].provider == "codex" { let _ = call(Cmd { op: "write", id, text: "${a.ais[i].system}\n$message" }) }
+    else {
+        a.ais[i].talk = murmur.reply.Exchange.new(message)
+        a.post_api(i)
+        return
+    }
+    if a.ais[i].ended is .Some(end) { let (code, errors) = end; let e = errors.clone(); a.ai_ended(id, code, e) }
+}
+
+pub fn App.post_api(mut a: App, i: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let claude = a.ais[i].provider == "anthropic"
+    let id = a.ais[i].id
+    let key = call(Cmd { op: "secret", text: if claude { "anthropic_key" } else { "openai_key" } }).text
+    if key.is_empty() { return a.answered(id, "", "Add your API key in Murmur › AI.") }
+    let model = j(a.ais[i].model)
+    let turns = std.json.encode(a.ais[i].talk.messages)
+    let system = j(a.ais[i].system)
+    let spent = now() - a.ais[i].sent
+    let ms = std.num.max(a.ais[i].limit_ms, spent + 1000) - spent
+    let json = "Content-Type: application/json"
+    if claude {
+        let body = "{\"model\":$model,\"max_tokens\":$API_MAX_TOKENS,\"system\":$system,\"messages\":$turns}"
+        let _ = call(Cmd { op: "http", id, url: "https://api.anthropic.com/v1/messages", method: "POST", text: body, ms, env: [json, "x-api-key: $key", "anthropic-version: 2023-06-01"] })
+    } else {
+        // no output limit: the model's own applies
+        let body = "{\"model\":$model,\"messages\":[{\"role\":\"system\",\"content\":$system},${turns[1..turns.len()]}}"
+        let _ = call(Cmd { op: "http", id, url: "https://api.openai.com/v1/chat/completions", method: "POST", text: body, ms, env: [json, "Authorization: Bearer $key"] })
+    }
+}
+
+@derive(std.Json) struct ApiProblem { message: str = "request failed" }
+@derive(std.Json) struct ApiError { error: ApiProblem = ApiProblem {} }
+
+/// True when the reply was for a rewriter.
+pub fn App.api_replied(mut a: App, e: Event) -> bool needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.ai_at(e.id) else { return false }
+    if !e.error.is_empty() { a.answered(e.id, "", "Network error: ${e.error}"); return true }
+    let label = murmur.rewrite.provider_label(a.ais[i].provider)
+    if e.n < 200 || e.n > 299 {
+        let why = try { std.json.decode<ApiError>(e.text)?.error.message } catch { std.json.Bad { .. } => "request failed" }
+        a.answered(e.id, "", "$label error ${e.n}: $why")
+        return true
+    }
+    try {
+        let r = if a.ais[i].provider == "anthropic" { murmur.reply.anthropic(e.text)? } else { murmur.reply.openai(e.text)? }
+        match a.ais[i].talk.saw(r)? {
+            .Some(t) => a.answered(e.id, t, "")
+            .None => a.post_api(i)
+        }
+    } catch { murmur.reply.Failed { message } => a.answered(e.id, "", message) }
+    true
+}
+
+/// One line from a child. The answer is used as soon as it appears: both apps go on for a second or so.
+pub fn App.on_line(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.ai_at(e.id) is .Some(i) {
+        if a.ais[i].sent != 0 {
+            if murmur.reply.early_answer(e.text) is .Some(t) { return a.answered(e.id, murmur.rewrite.tidy_output(t), "") }
+        }
+        if a.ais[i].out.len() + e.text.len() < MAX_OUT { a.ais[i].out.push(e.text); a.ais[i].out.push("\n") }
+        return
+    }
+    for i in 0..a.searches.len() {
+        if a.searches[i].id == e.id {
+            if a.searches[i].out.saw(e.text) { a.search_ended(e.id) }
+            return
+        }
+    }
+    for i in 0..a.probes.len() {
+        if a.probes[i].id == e.id {
+            if a.probes[i].out.len() + e.text.len() < 1024 * 1024 { a.probes[i].out.push(e.text); a.probes[i].out.push("\n") }
+            return
+        }
+    }
+}
+
+pub fn App.on_exit(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.ai_at(e.id) is .Some(i) {
+        // before it was asked anything: say why when it is
+        if a.ais[i].sent == 0 { a.ais[i].ended = .Some((e.n, e.text.clone())) } else { a.ai_ended(e.id, e.n, e.text) }
+        return
+    }
+    for s in a.searches { if s.id == e.id { return a.search_ended(e.id) } }
+    a.probe_ended(e)
+}
+
+/// The answer in what a child left behind.
+pub fn App.left_behind(a: App, i: u64) -> str needs { std.sys.Fs } fails { murmur.reply.Failed } {
+    if a.ais[i].provider != "codex" { return murmur.reply.parse_stream_result(a.ais[i].out)? }
+    try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(a.ais[i].file, MAX_OUT)?) } catch { std.sys.IoError { .. } => "" }
+}
+
+pub fn App.ai_ended(mut a: App, id: u64, code: i64, errors: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.ai_at(id) else { return }
+    let text = try { a.left_behind(i)? } catch { murmur.reply.Failed { message } => { return a.answered(id, "", message) } }
+    if code != 0 || murmur.text.trim(text).is_empty() { return a.answered(id, "", murmur.flow.cli_failure(a.ais[i].out, errors)) }
+    a.answered(id, murmur.rewrite.tidy_output(text), "")
+}
+
+/// Out of time: a last look for an answer that came in an unexpected shape.
+pub fn App.ai_late(mut a: App, id: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.ai_at(id) else { return }
+    if a.ais[i].sent == 0 { return }
+    let text = try { a.left_behind(i)? } catch { murmur.reply.Failed { .. } => "" }
+    if murmur.text.trim(text).is_empty() { a.answered(id, "", "The AI took too long, so Murmur pasted your raw words.") } else { a.answered(id, murmur.rewrite.tidy_output(text), "") }
+}
+
+/// A rewriter is done with: its child is ended and its file removed.
+pub fn App.take_ai(mut a: App, id: u64) -> Option<Ai> needs { MacSys, std.sys.Fs } {
+    let .Some(i) = a.ai_at(id) else { return .None }
+    let ai = try { a.ais.remove(i)? } catch { std.NotFound => { return .None } }
+    let _ = call(Cmd { op: "kill", id })
+    remove_file(ai.file)
+    .Some(ai)
+}
+
+pub fn App.drop_ai(mut a: App, id: u64) needs { MacSys, std.sys.Fs } { let _ = a.take_ai(id) }
+
+pub fn App.answered(mut a: App, id: u64, text: str, error: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(ai) = a.take_ai(id) else { return }
+    let ms = now() - ai.sent
+    let why = if error.is_empty() && murmur.text.trim(text).is_empty() { "The AI sent back an empty reply." } else { error.clone() }
+    a.report("rewrite", "{\"ok\":${why.is_empty()},\"ms\":$ms,\"provider\":${j(ai.provider)},\"idle_ms\":${ai.sent - ai.started},\"error\":${jn(why)}}")
+    if why.is_empty() { a.verified(ai.provider) } else if ai.for_what == .Verify || murmur.flow.is_auth_error(why) { a.not_verified(ai.provider) }
+    match ai.for_what {
+        .Take => { if a.mode == .Processing && a.take.run == ai.owner { a.got_rewrite(text, why) } }
+        .Verify => answer(ai.owner, "{\"ok\":${why.is_empty()},\"ms\":$ms,\"error\":${jn(why)}}")
+        .Test => { if why.is_empty() { answer(ai.owner, "{\"text\":${j(text)},\"ms\":$ms}") } else { refuse(ai.owner, why) } }
+    }
+}
+
+// ── web search ──
+
+pub fn App.start_search(mut a: App, message: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let s = a.take.settings.clone()
+    let claude = s.provider == "claude"
+    let id = a.id()
+    let bin = find_program(a, s.provider)
+    let file = "${a.places.tmp}/search-$id.txt"
+    let failed = "not installed"
+    if !bin.is_empty() {
+        if claude {
+            failed = try { murmur_store.write_private(file, murmur.research.RESEARCHER)?; "" } catch { std.sys.IoError { .. } => "couldn't start" }
+            if failed.is_empty() { failed = a.run_program(id, claude_args(bin, murmur.rewrite.claude_model(s), file, true), ["MAX_THINKING_TOKENS=0"]) }
+        } else { failed = a.run_program(id, a.codex_args(bin, s, file, true), []) }
+    }
+    if !failed.is_empty() { remove_file(file); return a.got_findings([], failed) }
+    let _ = call(Cmd { op: "write", id, text: if claude { claude_input(message) } else { "${murmur.research.RESEARCHER}\n$message" } })
+    a.searches.push(Search { id, run: a.take.run, file, started: now(), out: murmur.research.Output.new(!claude) })
+    a.take.search = id
+    a.after(murmur.research.LIMIT_MS, .SearchLimit, id)
+}
+
+pub fn App.take_search(mut a: App, id: u64) -> Option<Search> needs { MacSys, std.sys.Fs } {
+    for i in 0..a.searches.len() {
+        if a.searches[i].id == id {
+            let s = try { a.searches.remove(i)? } catch { std.NotFound => { return .None } }
+            let _ = call(Cmd { op: "kill", id })
+            remove_file(s.file)
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+pub fn App.drop_search(mut a: App, id: u64) needs { MacSys, std.sys.Fs } { let _ = a.take_search(id) }
+
+pub fn App.search_ended(mut a: App, id: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = a.take_search(id) else { return }
+    let why = ""
+    let found: Vec<str> = try { s.out.findings()? } catch { murmur.research.Failed { message } => { why = message; [] } }
+    a.finish_search(s.run, s.started, found, why)
+}
+
+pub fn App.search_late(mut a: App, id: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(s) = a.take_search(id) else { return }
+    a.finish_search(s.run, s.started, [], "took too long")
+}
+
+pub fn App.finish_search(mut a: App, run: u64, started: u64, move found: Vec<str>, why: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.report("research", "{\"ms\":${now() - started},\"findings\":${found.len()},\"fail\":${jn(why)}}")
+    if a.mode == .Processing && a.take.run == run { a.got_findings(found, why) }
+}

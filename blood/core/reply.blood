@@ -1,0 +1,123 @@
+/// Reading what the AI answered: the CLIs' streamed JSON lines and the two web APIs. Anything that
+/// isn't the expected JSON counts as no answer, never as a crash.
+namespace murmur.reply
+
+@derive(Show)
+pub struct Failed { message: str }
+
+pub const SIGN_IN: str = "Sign in first: open Murmur › AI and press Sign in."
+pub const PLAN_LIMIT: str = "Your plan's usage limit was reached, so Murmur pasted your raw words."
+
+priv fn json(line: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode<std.json.Value>(line)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// What is at `path` inside `v`, null when it isn't there.
+priv fn find(v: std.json.Value, path: [str]) -> std.json.Value {
+    let at = v.clone()
+    for key in path { at = at.get(key) ?? std.json.Value.Null }
+    at
+}
+
+priv fn text_at(v: std.json.Value, path: [str]) -> str {
+    if find(v, path) is .Str { value } { value } else { "" }
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool { find(v, [key.clone()]) is .Bool { value: true } }
+
+/// Every `{"type":"text"}` block in the array under `path`, joined.
+priv fn blocks(v: std.json.Value, path: [str]) -> str {
+    let list = find(v, path)
+    let out = ""
+    for i in 0..count(list) {
+        let b = list.at(i) ?? std.json.Value.Null
+        if text_at(b, ["type"]) == "text" { out.push(text_at(b, ["text"])) }
+    }
+    out
+}
+
+priv fn count(v: std.json.Value) -> u64 { if v is .List { items } { items.len() } else { 0 } }
+
+priv fn some(t: str) -> Option<str> { if murmur.text.trim(t).is_empty() { .None } else { .Some(t.clone()) } }
+
+/// A complete reply in one streamed line, taken as soon as it appears: Codex's agent message, or
+/// Claude Code's assistant message or final result. Errors are handled after the CLI exits.
+pub fn early_answer(line: str) -> Option<str> {
+    let v = match json(line) { .Some(x) => x, .None => { return .None } }
+    let kind = text_at(v, ["type"])
+    if kind == "item.completed" && text_at(v, ["item", "type"]) == "agent_message" { return some(text_at(v, ["item", "text"])) }
+    if kind == "result" { return if flag(v, "is_error") { .None } else { some(text_at(v, ["result"])) } }
+    if kind != "assistant" || text_at(v, ["message", "model"]) == "<synthetic>" || text_at(v, ["message", "stop_reason"]) == "tool_use" { return .None }
+    some(blocks(v, ["message", "content"]))
+}
+
+/// The final answer in Claude Code's whole stream-json output, "" when there is none.
+pub fn parse_stream_result(out: str) -> str fails { Failed } {
+    let lines = murmur.text.lines(out)
+    let last_error = ""
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let v = match json(lines[i]) { .Some(x) => x, .None => { continue } }
+        let kind = text_at(v, ["type"])
+        if kind == "result" {
+            let r = text_at(v, ["result"])
+            if !flag(v, "is_error") { return r }
+            let low = std.text.lower(r)
+            if murmur.text.contains_any(low, ["login", "log in", "auth"]) { fail Failed { message: SIGN_IN } }
+            if low.contains("limit") { fail Failed { message: PLAN_LIMIT } }
+            let short = murmur.text.first_chars(r, 140)
+            fail Failed { message: "Claude: $short" }
+        }
+        if kind == "error" && last_error.is_empty() { last_error = text_at(v, ["message"]) }
+    }
+    if !last_error.is_empty() { fail Failed { message: "Claude: $last_error" } }
+    ""
+}
+
+/// One reply from an API, and whether the output limit cut it off.
+@derive(Show, Eq)
+pub struct Reply { text: str, truncated: bool }
+
+pub fn anthropic(body: str) -> Reply fails { Failed } {
+    let v = match json(body) { .Some(x) => x, .None => { fail Failed { message: "Claude sent something unreadable." } } }
+    let stop = text_at(v, ["stop_reason"])
+    if stop == "refusal" { fail Failed { message: "Claude declined this request, so Murmur pasted your raw words." } }
+    Reply { text: blocks(v, ["content"]), truncated: stop == "max_tokens" }
+}
+
+pub fn openai(body: str) -> Reply fails { Failed } {
+    let v = match json(body) { .Some(x) => x, .None => { fail Failed { message: "OpenAI sent something unreadable." } } }
+    let first = find(v, ["choices"]).at(0) ?? std.json.Value.Null
+    Reply { text: text_at(first, ["message", "content"]), truncated: text_at(first, ["finish_reason"]) == "length" }
+}
+
+@derive(std.Json)
+pub struct Message { pub role: str, pub content: str }
+
+/// A conversation with a web API that goes on until the model finishes: a reply cut off by the
+/// output limit goes back as the assistant's turn with a request to continue, and the pieces are joined.
+pub struct Exchange { pub messages: Vec<Message>, out: str = "", rounds: u64 = 0 }
+
+pub fn Exchange.new(user: str) -> Exchange { Exchange { messages: [Message { role: "user", content: user.clone() }] } }
+
+/// Takes one reply: the whole answer, or none when `messages` has to be sent again.
+pub fn Exchange.saw(mut e: Exchange, r: Reply) -> Option<str> fails { Failed } {
+    e.out.push(r.text)
+    if r.truncated && e.rounds < murmur.rewrite.MAX_CONTINUATIONS {
+        e.rounds += 1
+        e.messages.push(Message { role: "assistant", content: r.text.clone() })
+        e.messages.push(Message { role: "user", content: murmur.rewrite.CONTINUE_MSG })
+        return .None
+    }
+    let t = murmur.rewrite.tidy_output(e.out)
+    if t.is_empty() { fail Failed { message: "Empty AI response" } }
+    .Some(t)
+}
+
+/// The last `n` characters of `s` on one line, for the log.
+pub fn excerpt(s: str, n: u64) -> str {
+    let flat = murmur.text.squash(s)
+    let skip = std.num.max(murmur.text.char_count(flat), n) - n
+    flat[murmur.text.first_chars(flat, skip).len()..flat.len()].clone()
+}

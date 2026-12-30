@@ -1,0 +1,88 @@
+/// The automatic test: MURMUR_SELFTEST=clip.wav plays the clip as if it came from the microphone,
+/// through the real windows, and ends the app. Findings go to MURMUR_REPORT as JSON lines.
+/// MURMUR_SELFTEST_STEPS (";" between): press, release, escape, stop, sleep:ms, wait:phase, idle,
+/// said (the clip has played), wake (listen for the phrase), click:selector, probe:selector,
+/// main:selector (a click in the settings window), show:section, still (no fades), js:/path (a script in that window), shot:window=/path.png.
+namespace murmur_app
+
+pub fn App.load_test(mut a: App, wav: str, steps: str) needs { std.sys.Fs, std.sys.Clock } {
+    a.trial.steps = std.text.split(if steps.is_empty() { "sleep:1500;press;said;release;idle;sleep:900" } else { steps }, ";")
+    try {
+        let clip = murmur.audio.read_wav(std.sys.Fs.read_regular_bounded(wav, 512 * 1024 * 1024)?)?
+        a.trial.clip = clip.samples
+        a.trial.rate = clip.rate
+    } catch { _ => { a.trouble("the test clip couldn't be read"); a.trial.done = true; a.quit = true } }
+    a.after(500, .Script, 0)
+}
+
+/// The clip in place of a microphone, in real time; silence after it.
+pub fn App.replay(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if !a.mic_on { return }
+    let due = (now() - a.trial.played_from) * a.trial.rate.to_u64() / 1000
+    let x: Vec<f32> = []
+    while a.trial.played < due {
+        x.push(if a.trial.played < a.trial.clip.len() { a.trial.clip[a.trial.played] } else { 0.0001 })
+        a.trial.played += 1
+    }
+    a.only_after(33, .Replay, 0)
+    if !x.is_empty() { a.on_samples(x) }
+}
+
+priv fn click(win: str, sel: str, really: bool) needs { MacSys } {
+    let act = if really { "if(b){for(const t of ['pointerdown','mousedown','pointerup','mouseup'])b.dispatchEvent(new PointerEvent(t,{bubbles:true,cancelable:true,button:0,pointerType:'mouse'}));if('$win'==='main')b.click()}" } else { "" }
+    let js = "(()=>{let n=0;const go=()=>{const b=document.querySelector(${j(sel)});if(!b&&++n<60)return setTimeout(go,50);${act}__TAURI__.core.invoke('ui_report',{page:'selftest',data:{sel:${j(sel)},found:!!b,pressed:b?.getAttribute('aria-pressed')??null,disabled:b?.disabled??null,text:'$win'==='main'?(b?.innerText??'').slice(0,200):null}})};go()})()"
+    let _ = call(Cmd { op: "eval", win: win.clone(), text: js })
+}
+
+/// Does the next step, or waits for the condition of the current one.
+pub fn App.script(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.trial.done { return }
+    a.after(20, .Script, 0)
+    if a.trial.at >= a.trial.steps.len() {
+        a.report("exit", "{\"mode\":${j("${a.mode}")},\"rss\":${std.perf.rss_bytes() ?? 0}}")
+        a.trial.done = true
+        a.quit = true
+        return
+    }
+    let step = murmur.text.trim(a.trial.steps[a.trial.at])
+    let cut = murmur.text.find_from(step, ":", 0) ?? step.len()
+    let cmd = step[0..cut].clone()
+    let rest = if cut < step.len() { step[cut + 1..step.len()].clone() } else { "" }
+    if a.trial.since == 0 { a.trial.since = now(); a.report("step", j(step)) }
+    let waited = now() - a.trial.since
+    let over = match cmd {
+        "sleep" => waited >= (std.text.parse_u64(rest) ?? 0)
+        "wait" => a.phase == rest || waited > 120000
+        "idle" => a.mode == .Idle || waited > 120000
+        "said" => a.trial.played >= a.trial.clip.len() || waited > 120000
+        _ => true
+    }
+    if !over { return }
+    a.trial.at += 1
+    a.trial.since = 0
+    match cmd {
+        "press" => a.on_press()
+        "release" => a.on_release()
+        "escape" => a.on_escape()
+        "stop" => a.stop()
+        "wake" => { a.settings.wake_word = true; a.only_after(10, .Wake, 0) }
+        "click" => click("overlay", rest, true)
+        "probe" => click("overlay", rest, false)
+        "main" => click("main", rest, true)
+        "show" => show_main(rest)
+        "js" => {
+            // a script file run in the settings window
+            let js = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(rest, 1024 * 1024) ?? std.bytes.Bytes.new())
+            let _ = call(Cmd { op: "eval", win: "main", text: js })
+        }
+        // with the display asleep, fades never run: pictures need the finished look
+        "still" => { for win in ["main", "overlay"] {
+            let _ = call(Cmd { op: "eval", win: win.clone(), text: "document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition:none!important}'}));0" })
+        } }
+        "shot" => {
+            let at = murmur.text.find_from(rest, "=", 0) ?? 0
+            let _ = call(Cmd { op: "snapshot", win: rest[0..at].clone(), path: rest[at + 1..rest.len()].clone() })
+        }
+        _ => ()
+    }
+}

@@ -1,0 +1,30 @@
+namespace murmur.chatgpt
+
+const JWT: str = "eyJhbGciOiJub25lIn0.eyJleHAiOjE3MDAwMDAwMDAsInN1YiI6IngifQ.c2ln"
+
+test "reads the expiry of a token" {
+    assert (jwt_exp(JWT) ?? 0) == 1700000000
+    assert jwt_exp("not-a-jwt").is_none() && jwt_exp("a.%%%.c").is_none() && jwt_exp("a..c").is_none()
+}
+
+test "a login needs a chatgpt token" {
+    let l = read_login("{\"tokens\":{\"access_token\":\"$JWT\",\"account_id\":\"acc\"},\"OPENAI_API_KEY\":null}")?
+    std.test.assert_eq("account", l.account, "acc")
+    assert stale(l, 1699999990, 60) && !stale(l, 1690000000, 60)
+    for bad in ["", "{}", "{\"tokens\":null}", "{\"tokens\":{\"access_token\":\"\"}}", "{\"tokens\":{\"access_token\":\"a\\r\\nX: y\"}}"] { assert (try read_login(bad)).is_err() }
+}
+
+test "errors in words" {
+    assert friendly(401, "").contains("Sign in") && friendly(429, "null").contains("limit") && friendly(404, "").contains("Built-in")
+    assert friendly(403, "{\"detail\":\"no\"}").contains("(no)")
+    assert is_transient(friendly(503, "")) && is_transient(friendly(429, "")) && !is_transient(friendly(401, ""))
+    std.test.assert_eq("text", heard("{\"text\":\"hi\"}"), "hi")
+    std.test.assert_eq("junk", heard("<html>"), "")
+}
+
+test "any login file is survivable" (seed: u64, mut random: std.Tape) {
+    let s = murmur.text.scrap(mut random, ["{", "}", "\"tokens\"", ":", "\"access_token\"", "\"a.b.c\"", ".", "eyJ", "é", "[", "null", ",", "\"detail\"", "="])
+    let _ = try read_login(s)
+    let _ = jwt_exp(s)
+    let _ = friendly(403, s)
+}

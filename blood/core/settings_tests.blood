@@ -1,0 +1,57 @@
+namespace murmur.settings
+
+test "defaults survive normalizing" {
+    std.test.assert_eq("json", std.json.encode(normalized(defaults())), std.json.encode(defaults()))
+    assert !defaults().restore_clipboard
+}
+
+test "normalizes on save" {
+    let s = parse("{\"shortcut\":\"  \",\"provider\":\"gemini\",\"style\":\" polished \",\"voice\":\"whisper\",\"language\":\"\",\"claude_model\":\" \",\"codex_model\":\" gpt-5 \",\"anthropic_model\":\"\",\"openai_model\":\"  gpt-5 \",\"dictionary\":[\" Murmur \",\"\",\"Murmur\",\"Kubernetes\"],\"context_styles\":{\"chat\":\"main\",\"email\":\"bogus\",\"ai\":\"prompt\"},\"wake_phrase\":\"  hey   there   computer  please  now \",\"end_pause_ms\":50}")?
+    let d = defaults()
+    std.test.assert_eq("shortcut", s.shortcut, d.shortcut)
+    std.test.assert_eq("provider", s.provider, "claude")
+    std.test.assert_eq("style", s.style, "polished")
+    std.test.assert_eq("voice", s.voice, "local")
+    std.test.assert_eq("language", s.language, "auto")
+    std.test.assert_eq("claude", s.claude_model, "haiku")
+    std.test.assert_eq("codex", s.codex_model, "gpt-5")
+    std.test.assert_eq("anthropic", s.anthropic_model, d.anthropic_model)
+    std.test.assert_eq("openai", s.openai_model, "gpt-5")
+    std.test.assert_eq("dictionary", std.text.join(s.dictionary, "|"), "Murmur|Kubernetes")
+    assert s.context_styles.len() == 2 && !s.context_styles.contains_str("email")
+    std.test.assert_eq("wake", s.wake_phrase, "hey there computer please")
+    assert s.end_pause_ms == END_PAUSE_MIN
+    assert parse("{\"end_pause_ms\":60000}")?.end_pause_ms == END_PAUSE_MAX
+    std.test.assert_eq("no words", normalize_wake_phrase("  , "), "Hey Murmur")
+    std.test.assert_eq("spaces", normalize_wake_phrase("Okay   Murmur"), "Okay Murmur")
+}
+
+test "old short pause becomes three seconds once" {
+    assert parse("{\"end_pause_ms\":1000}")?.end_pause_ms == 3000
+    assert parse("{}")?.end_pause_ms == 3000 && parse("{}")?.settings_rev == SETTINGS_REV
+    assert parse("{\"end_pause_ms\":5000}")?.end_pause_ms == 5000
+    assert parse("{\"end_pause_ms\":2200}")?.end_pause_ms == 2200
+    assert parse("{\"end_pause_ms\":1500,\"settings_rev\":1}")?.end_pause_ms == 1500
+}
+
+test "files from another version load" {
+    // fields this version doesn't know are ignored, and old history has no app or style
+    std.test.assert_eq("unknown", parse("{\"provider\":\"off\",\"from_the_future\":{\"a\":[1,2]}}")?.provider, "off")
+    let h = std.json.decode<Vec<HistoryItem>>("[{\"ts\":1,\"raw\":\"um hi\",\"text\":\"Hi\",\"provider\":\"claude\",\"seconds\":1.5,\"ms\":20}]")?
+    assert h.len() == 1 && h[0].app.is_empty() && h[0].findings.is_empty() && h[0].seconds == 1.5
+}
+
+test "write in takes known languages only" {
+    std.test.assert_eq("es", translate_to(parse("{\"write_in\":\" es \"}")?) ?? "", "Spanish")
+    std.test.assert_eq("unknown", parse("{\"write_in\":\"klingon\"}")?.write_in, "")
+    assert translate_to(defaults()).is_none()
+    let s = parse("{\"write_in\":\"es\"}")?
+    s.style = "edit"
+    assert translate_to(s).is_none()
+}
+
+test "snippets load and are cleaned" {
+    let s = parse("{\"snippets\":[{\"say\":\" my  sig \",\"text\":\"A\"},{\"say\":\"\",\"text\":\"B\"}],\"voice_send\":true}")?
+    assert s.voice_send && s.snippets.len() == 1
+    std.test.assert_eq("say", s.snippets[0].say, "my sig")
+}

@@ -1,0 +1,276 @@
+/// Everything Murmur knows while it runs. One thread owns it (the event loop in main.blood), so
+/// there are no locks; whatever takes time is started with an id and answered by an event.
+namespace murmur_app
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Idle, Holding, HandsFree, Processing }
+
+/// A take opened by "Hey Murmur …": the recording starts with the clip that matched.
+pub struct WakeTake {
+    phrase: str
+    /// samples of that clip at the start of the recording
+    lead: u64
+    /// what the wake check heard after the phrase
+    rest: str
+}
+
+/// One dictation, from the key press until it is in History.
+pub struct Take {
+    run: u64 = 0
+    open: bool = false
+    front: murmur.apps.Front = murmur.apps.Front {}
+    /// as they were at the press, with the style chosen for this app
+    settings: murmur.settings.Settings = murmur.settings.defaults()
+    /// text that was selected at the press: the speech says how to change it
+    selection: str = ""
+    wake: Option<WakeTake> = .None
+    keep_quiet: bool = false
+    started: u64 = 0
+    ears: murmur.endpoint.EndOfSpeech = murmur.endpoint.EndOfSpeech.new()
+    level: f32 = 0.0
+    metered: u64 = 0
+    ring: bool = false
+    rate: u32 = 16000
+    samples: Vec<f32> = []
+    lost: bool = false
+    /// the rewriter started for it: 0 when there is none, with why
+    ai: u64 = 0
+    ai_error: str = ""
+    research_offered: bool = false
+    research: Option<bool> = .None
+    skipped: bool = false
+    search: u64 = 0
+    // from here on: filled in after the key is let go
+    ended: u64 = 0
+    seconds: f32 = 0.0
+    audio: Vec<f32> = []
+    kept: str = ""
+    raw: str = ""
+    text: str = ""
+    used: str = ""
+    warning: str = ""
+    note: str = ""
+    send: bool = false
+    linked: u64 = 0
+    asked: bool = false
+    findings: Vec<str> = []
+    /// the prompt is written and waits for the research
+    written: bool = false
+    copied: bool = false
+    /// ⌘V is on its way: too late to stop
+    pasting: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum AiUse { Take, Verify, Test }
+
+/// A rewriter: a command-line app started early and waiting for its input, or a web API.
+pub struct Ai {
+    id: u64
+    for_what: AiUse
+    /// the take, or the page's question it answers
+    owner: u64
+    provider: str
+    model: str
+    system: str
+    /// Claude Code: the system prompt. Codex: where it writes its answer.
+    file: str = ""
+    limit_ms: u64
+    started: u64
+    sent: u64 = 0
+    out: str = ""
+    /// it ended before it was given anything to do
+    ended: Option<(i64, str)> = .None
+    talk: murmur.reply.Exchange = murmur.reply.Exchange.new("")
+}
+
+pub struct Search { id: u64, run: u64, file: str, started: u64, out: murmur.research.Output }
+
+@derive(Copy, Eq, Show)
+pub enum Why { Take, SinceWake, Wake, Recover }
+
+/// Audio being turned into text, kept so another recognizer can try when the first one fails.
+pub struct Hearing {
+    id: u64
+    why: Why
+    run: u64
+    engine: str
+    audio: Vec<f32>
+    vocab: Vec<str>
+    language: str
+    /// the recording for ChatGPT or Apple, or the kept one being recovered
+    file: str = ""
+    kept: str = ""
+    voiced_ms: u64 = 0
+    renewed: bool = false
+    started: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProbeKind { Path, Features, Claude, Codex, Account, Renew, Reset, Heal }
+
+/// A short command whose whole output is wanted.
+pub struct Probe { id: u64, kind: ProbeKind, owner: u64 = 0, out: str = "", late: bool = false }
+
+/// The settings page waiting for both command-line apps' status.
+pub struct Ask { id: u64, claude: Option<murmur.flow.Account> = .None, codex: Option<murmur.flow.Account> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum Tick { Dismiss, Watch, AiLimit, SearchLimit, ProbeLimit, Send, Recover, Wake, Update, Shortcut, Replay, Script, Quit }
+
+@derive(Copy)
+pub struct Timer { at: u64, tick: Tick, id: u64 }
+
+@derive(std.Json)
+pub struct Verified { at_ms: u64 = 0, account: Option<str> = .None }
+
+/// setup.json: what only Murmur writes, never the settings page.
+@derive(std.Json)
+pub struct Setup {
+    /// connections that answered a real request, and when
+    verified: std.Map<str, Verified> = std.Map.new()
+    installers_handled: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Update { state: str = "idle", version: Option<str> = .None, progress: Option<u64> = .None, notes: Option<str> = .None, error: Option<str> = .None }
+
+/// Where things are. Read from the environment once, at the start.
+pub struct Places {
+    home: str
+    /// settings, history, recordings still to be transcribed
+    data: str
+    /// the other Murmur's data, copied once
+    old: str
+    log: str
+    /// a private folder for files that are gone after use
+    tmp: str
+    codex: str
+    shell: str
+    /// inside the app
+    resources: str
+    model: str
+    dirs: Vec<str>
+}
+
+/// The automatic test (selftest.blood).
+pub struct Script {
+    on: bool = false
+    report: str = ""
+    paste: bool = false
+    /// pretends this app (bundle id) is in front
+    app: str = ""
+    steps: Vec<str> = []
+    at: u64 = 0
+    since: u64 = 0
+    clip: Vec<f32> = []
+    rate: u32 = 16000
+    /// when the clip started playing, and how much of it has
+    played_from: u64 = 0
+    played: u64 = 0
+    fault: str = ""
+    done: bool = false
+}
+
+pub struct App {
+    places: Places
+    settings: murmur.settings.Settings
+    history: Vec<murmur.settings.HistoryItem>
+    setup: Setup
+    trial: Script = Script {}
+
+    mode: Mode = .Idle
+    /// goes up with every dictation and every stop: work carrying an older number is void
+    run: u64 = 0
+    take: Take = Take {}
+    /// stopped while being transcribed: their words still go to History
+    stopped: Vec<Take> = []
+
+    phase: str = "idle"
+    /// goes up with every phase shown, so an old dismissal can't hide a newer one
+    seq: u64 = 0
+    ids: u64 = 0
+    timers: Vec<Timer> = []
+
+    ais: Vec<Ai> = []
+    searches: Vec<Search> = []
+    hearings: Vec<Hearing> = []
+    /// clips on their way to the speech worker
+    outbox: Vec<Clip> = []
+    probes: Vec<Probe> = []
+    asks: Vec<Ask> = []
+    speech_asks: Vec<u64> = []
+    update_asks: Vec<u64> = []
+    codex_features: Option<str> = .None
+    model_error: str = ""
+
+    /// the microphone is on, for a take or for the wake word
+    mic_on: bool = false
+    /// macOS has let Murmur use the microphone, so a take may open it before checking again
+    mic_ok: bool = false
+    mic_rate: u32 = 48000
+    mic_name: str = ""
+    heard_any: bool = false
+    last_audio: u64 = 0
+
+    wake_ear: murmur.wake.Segmenter = murmur.wake.Segmenter.new()
+    /// a clip being checked for the phrase, and what was said since
+    wake_clip: Vec<f32> = []
+    wake_more: Vec<f32> = []
+    wake_check: u64 = 0
+
+    shortcut_on: bool = false
+    shortcut_paused: bool = false
+    shortcut_error: str = ""
+    update: Update = Update {}
+    update_id: u64 = 0
+
+    /// History shows words that aren't on disk yet, and the recordings of those
+    unsaved: bool = false
+    held: Vec<str> = []
+    /// kept recordings that failed again this time round
+    tried: Vec<str> = []
+    stashes: u64 = 0
+    quit: bool = false
+}
+
+/// Milliseconds that only go up.
+pub fn now() -> u64 { std.perf.now_ns() / 1000000 }
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+pub fn App.id(mut a: App) -> u64 { a.ids += 1; a.ids }
+
+pub fn App.after(mut a: App, ms: u64, tick: Tick, id: u64) { a.timers.push(Timer { at: now() + ms, tick, id }) }
+
+/// Drops the timers of this kind, so there is only ever one.
+pub fn App.only_after(mut a: App, ms: u64, tick: Tick, id: u64) {
+    a.timers.retain({ (t: Timer) -> bool => t.tick != tick })
+    a.after(ms, tick, id)
+}
+
+/// A string as JSON.
+pub fn j(s: str) -> str { std.json.encode(s) }
+
+/// Text, or null for none.
+pub fn jn(s: str) -> str { if s.is_empty() { "null" } else { j(s) } }
+
+/// The log: what happened and how long it took, never what was said. Self-tests get a copy.
+pub fn App.report(a: App, kind: str, data: str) needs { std.sys.Fs, std.sys.Clock } {
+    let line = "{\"t\":${wall_ms()},\"kind\":${j(kind)},\"data\":$data}\n"
+    append(a.places.log, line)
+    if !a.trial.report.is_empty() { append(a.trial.report, line) }
+}
+
+pub fn App.trouble(a: App, what: str) needs { std.sys.Fs, std.sys.Clock } { a.report("error", j(what)) }
+
+priv fn append(path: str, line: str) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn remove_file(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () } }
+}

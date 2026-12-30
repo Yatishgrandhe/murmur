@@ -1,0 +1,6 @@
+/// Murmur's core, ported from src-tauri/src. No access to files, network, processes or C.
+Package {
+    name: "murmur"
+    version: "0.9.0"
+    caps: []
+}

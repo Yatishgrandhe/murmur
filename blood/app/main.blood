@@ -1,0 +1,217 @@
+/// Murmur Blood: hold a shortcut, speak, and polished text appears wherever you're typing.
+///
+/// This thread runs the windows and one event loop that owns all the state. A second thread owns the
+/// speech model. Everything else that takes time is a child process or a request the Mac runs, and
+/// comes back as an event.
+namespace murmur_app
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { MacSys, PostSys, murmur_whisper.WhisperSys, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let trial = env("MURMUR_SELFTEST")
+        let home = env("HOME")
+        let begun = call(Cmd { op: "start", flag: !trial.is_empty(), path: if trial.is_empty() { "" } else { env("MURMUR_RESOURCES") }, argv: [
+            "dictate|Start Dictation", "copy-last|Copy Last Dictation", "prompt|Prompt Mode: turn speech into AI prompts", "-"
+            "open|Open Murmur…", "history|History", "update|Check for Updates…", "-", "quit|Quit Murmur"
+        ] })
+        if !begun.error.is_empty() { std.sys.Stdio.eprintln("murmur: ${begun.error}"); return 0 }
+        let a = try { open_app(home, begun.text, trial)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("murmur: no folder to keep settings in"); return 1 } }
+        let inbox = std.sync.Channel.new<Clip>(0)
+        scope {
+            let model = a.places.model.clone()
+            let worker = fork { listen(inbox, model) }
+            run(mut a, inbox)
+            std.sync.Channel.close(inbox)
+            let _ = std.tasks.Task.join(move worker)
+        }
+        std.sync.Channel.release(move inbox)
+        0
+    }
+}
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? "" }
+
+/// Finds the folders and loads what was saved.
+priv fn open_app(home: str, resources: str, trial: str) -> App needs { MacSys, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let data = "$home/Library/Application Support/Murmur Blood"
+    let logs = "$home/Library/Logs/Murmur Blood"
+    if !trial.is_empty() {
+        // never the person's own files
+        let mine = env("MURMUR_DATA")
+        data = if mine.is_empty() { "$trial.data" } else { mine }
+        logs = data.clone()
+    }
+    let base = env("TMPDIR")
+    let tmp = "${if base.is_empty() { "/tmp" } else { std.text.strip_suffix(base, "/") ?? base.clone() }}/murmur-blood"
+    if !trial.is_empty() { tmp = "$data/tmp" }
+    std.sys.Fs.make_dir_all(data)?
+    std.sys.Fs.make_dir_all(logs)?
+    private_dir(tmp)
+    private_dir("$tmp/empty")
+    let old = "$home/Library/Application Support/Murmur"
+    let places = Places {
+        home: home.clone(), old, log: "$logs/murmur.log", tmp, shell: env("SHELL"), resources: resources.clone()
+        codex: "${if env("CODEX_HOME").is_empty() { "$home/.codex" } else { env("CODEX_HOME") }}/auth.json"
+        model: if env("MURMUR_MODEL").is_empty() || trial.is_empty() { "$resources/models/ggml-small.en-q5_1.bin" } else { env("MURMUR_MODEL") }, dirs: [], data
+    }
+    // the last run's leftovers
+    let stale = std.sys.Fs.list(places.tmp) ?? []
+    for f in stale { if f.kind == .File { remove_file("${places.tmp}/${f.name}") } }
+    if trial.is_empty() { adopt_settings(places) }
+    let settings = murmur_store.load_settings(places.data)
+    let history = murmur_store.load_history(places.data)
+    let setup = try { std.json.decode<Setup>(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded("${places.data}/setup.json", 1024 * 1024)?))? } catch { _ => Setup {} }
+    let a = App { places, settings, history, setup }
+    let logged = try { std.sys.Fs.stat(a.places.log)?.len } catch { std.sys.IoError { .. } => 0 }
+    if logged > 2000000 { remove_file(a.places.log) }
+    a.add_dirs("${env("PATH")}:$home/.local/bin:$home/.claude/local:$home/.npm-global/bin:$home/.bun/bin:$home/.volta/bin:$home/.cargo/bin:/opt/homebrew/bin:/usr/local/bin")
+    if !trial.is_empty() {
+        a.trial.on = true
+        a.trial.report = env("MURMUR_REPORT")
+        a.trial.paste = !env("MURMUR_SELFTEST_PASTE").is_empty()
+        a.trial.app = env("MURMUR_SELFTEST_APP")
+        a.trial.fault = env("MURMUR_SELFTEST_FAULT")
+        let settings_in = env("MURMUR_SETTINGS")
+        if !settings_in.is_empty() { a.settings = murmur.settings.parse(settings_in) ?? murmur.settings.defaults() }
+        a.load_test(trial, env("MURMUR_SELFTEST_STEPS"))
+    }
+    a
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } { try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch { std.sys.IoError { .. } => () } }
+
+/// The first start takes over the other Murmur's settings and history. Copies: that app keeps its own.
+priv fn adopt_settings(p: Places) needs { std.sys.Fs } {
+    for name in ["settings.json", "history.json"] {
+        let to = "${p.data}/$name"
+        let have = try { let _ = std.sys.Fs.stat(to)?; true } catch { std.sys.IoError { .. } => false }
+        if !have { try { murmur_store.write_private(to, std.sys.Fs.read_regular_bounded("${p.old}/$name", 256 * 1024 * 1024)?)? } catch { std.sys.IoError { .. } => () } }
+    }
+}
+
+priv fn run(mut a: App, inbox: std.sync.Channel<Clip>) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    murmur_store.adopt(a.places.data) // before any take can start
+    a.settings_changed()
+    a.mic_ok = a.trial.on || call(Cmd { op: "permissions" }).mic == "granted"
+    let first = !a.settings.onboarded
+    let updated = a.settings.last_version != VERSION
+    if updated {
+        a.settings.last_version = VERSION
+        try { murmur_store.save_settings(a.places.data, a.settings)? } catch { std.sys.IoError { .. } => a.trouble("settings couldn't be saved") }
+    }
+    let why = a.set_shortcut(a.settings.shortcut.clone())
+    a.report("startup", "{\"version\":${j(VERSION)},\"shortcut\":${j(a.settings.shortcut)},\"shortcut_error\":${jn(why)}}")
+    if !a.trial.on {
+        if updated && !first { a.heal() }
+        if !why.is_empty() { a.show("error", "", why, false) }
+        a.after(20000, .Update, 0)
+    }
+    // the login shell knows where the person's command-line apps are
+    let shell = if a.places.shell.starts_with("/") { a.places.shell.clone() } else { "/bin/zsh" }
+    a.probe_at(.Path, shell, ["-lc", "printf %s \"$$PATH\""], 5000, 0)
+    a.after(3000, .Recover, 0)
+
+    let buf = Vec.filled<u8>(65536, 0)
+    while !a.quit {
+        a.run_timers()
+        while !a.outbox.is_empty() {
+            let clip = try { a.outbox.remove(0)? } catch { std.NotFound => { break } }
+            let _ = inbox.send(move clip)
+        }
+        if a.quit { break }
+        if next_event(mut buf, a.next_timer()) is .Some(e) { a.on_event(e, first) }
+        if buf.len() > 1024 * 1024 { buf = Vec.filled<u8>(65536, 0) }
+    }
+    a.close()
+}
+
+/// Nothing may outlive the app: children, files, an open microphone.
+pub fn App.close(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let _ = call(Cmd { op: "mic" })
+    let ids: Vec<u64> = []
+    for x in a.ais { ids.push(x.id) }
+    for x in a.searches { ids.push(x.id) }
+    for x in a.probes { ids.push(x.id) }
+    for id in ids { let _ = call(Cmd { op: "kill", id }) }
+    let stale = std.sys.Fs.list(a.places.tmp) ?? []
+    for f in stale { if f.kind == .File { remove_file("${a.places.tmp}/${f.name}") } }
+    a.report("quit", "null")
+}
+
+/// How long the windows may run before something is due.
+pub fn App.next_timer(a: App) -> u32 {
+    let t = now()
+    let at = t + 60000
+    for x in a.timers { at = std.num.min(at, x.at) }
+    (std.num.max(at, t) - t).to_u32()
+}
+
+pub fn App.run_timers(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let t = now()
+    let due: Vec<Timer> = []
+    for x in a.timers { if x.at <= t { due.push(x) } }
+    if due.is_empty() { return }
+    a.timers.retain({ (x: Timer) -> bool => x.at > t })
+    for x in due {
+        match x.tick {
+            .Dismiss => { if a.seq == x.id { tell_page("overlay", "dismiss", "null") } }
+            .Watch => { if x.id == a.run { a.watch() } }
+            .AiLimit => a.ai_late(x.id)
+            .SearchLimit => a.search_late(x.id)
+            .ProbeLimit => a.probe_late(x.id)
+            .Send => a.press_return(x.id)
+            .Recover => a.recover()
+            .Wake => a.tend_wake()
+            .Shortcut => a.tend_shortcut()
+            .Update => { if a.settings.auto_update { a.check_update() }; a.only_after(6 * 3600 * 1000, .Update, 0) }
+            .Replay => a.replay()
+            .Script => a.script()
+            .Quit => { a.quit = true }
+        }
+    }
+}
+
+pub fn App.on_event(mut a: App, e: Event, first: bool) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    match e.ev {
+        "mic" => a.on_mic()
+        "press" => a.on_press()
+        "release" => a.on_release()
+        "escape" => a.on_escape()
+        "heard" => a.on_heard(e)
+        "line" => a.on_line(e)
+        "exit" => a.on_exit(e)
+        "http" => { if !a.api_replied(e) && !a.chatgpt_replied(e) { let _ = a.update_replied(e) } }
+        "prepared" => a.on_prepared(e)
+        "pasted" => a.on_pasted(e)
+        "invoke" => a.on_invoke(e)
+        "permission" => a.on_permission(e.id)
+        "menu" => a.on_menu(e.text)
+        "reopen" => show_main("")
+        // opened by the person: show the window. Started at login: stay in the menu bar unless setup isn't finished
+        "launched" => { if !a.trial.on && (first || !e.ok) { show_main("") } }
+        "model" => {
+            a.report("local_stt_loaded", "{\"ms\":${e.n},\"error\":${jn(e.error)}}")
+            a.model_error = e.error.clone()
+            a.only_after(50, .Wake, 0)
+        }
+        "page_died" | "trouble" | "unreadable" => a.trouble("${e.ev} ${e.text}")
+        _ => ()
+    }
+}
+
+pub fn App.on_menu(mut a: App, item: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    match item {
+        "dictate" => { if a.mode == .Idle { a.begin(true, .None, []) } else { a.stop() } }
+        "copy-last" => a.copy_last()
+        "prompt" => {
+            a.settings.style = if a.settings.style == "prompt" { "clean" } else { "prompt" }
+            try { murmur_store.save_settings(a.places.data, a.settings)? } catch { std.sys.IoError { .. } => a.trouble("settings couldn't be saved") }
+            a.settings_changed()
+            tell_page("main", "settings-changed", "null")
+        }
+        "open" => show_main("")
+        "history" => show_main("history")
+        "update" => { if a.update.state == "available" { a.open_update() } else { show_main("home"); a.check_update() } }
+        "quit" => { a.quit = true }
+        _ => ()
+    }
+}

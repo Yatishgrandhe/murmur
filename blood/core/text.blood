@@ -1,0 +1,104 @@
+/// Unicode-aware text helpers shared by the other modules.
+namespace murmur.text
+
+/// The words of `s`, split at any Unicode whitespace.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            if start is .Some(a) { out.push(s[a..at].clone()) }
+            start = .None
+        } else if start.is_none() {
+            start = .Some(at)
+        }
+        at += d.len
+    }
+    if start is .Some(a) { out.push(s[a..s.len()].clone()) }
+    out
+}
+
+/// `s` with every run of whitespace as one space and none at the ends.
+pub fn squash(s: str) -> str { std.text.join(words(s), " ") }
+
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// The first `n` characters of `s`.
+pub fn first_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let left = n
+    while at < s.len() && left > 0 {
+        at += std.text.decode_char(s, at).len
+        left -= 1
+    }
+    s[0..at].clone()
+}
+
+pub fn has_alphanumeric(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// `s` without Unicode whitespace at its ends.
+pub fn trim(s: str) -> str { trim_by(s, { (c: std.text.Char) -> bool => std.text.is_whitespace(c) }) }
+
+/// `s` without anything but letters and digits at its ends.
+pub fn bare(s: str) -> str { trim_by(s, { (c: std.text.Char) -> bool => !std.text.is_alphanumeric(c) }) }
+
+priv fn trim_by(s: str, drop: |std.text.Char| -> bool) -> str {
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !drop(d.c) {
+            if start.is_none() { start = .Some(at) }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    s[(start ?? end)..end].clone()
+}
+
+/// The lines of `s` without their line ends. A line break at the very end adds no empty line.
+pub fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start < s.len() {
+        let end = find_from(s, "\n", start) ?? s.len()
+        let stop = if end > start && end < s.len() && std.text.byte(s, end - 1) == 13 { end - 1 } else { end }
+        out.push(s[start..stop].clone())
+        start = end + 1
+    }
+    out
+}
+
+pub fn find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(std.text.find_from(s, needle, from)?) } catch { std.NotFound => .None }
+}
+
+/// The runs of letters and digits in `s`, in lower case.
+pub fn alnum_words(s: str) -> Vec<str> {
+    let spaced = ""
+    for c in std.text.lower(s).chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut spaced, c) } else { spaced.push(" ") }
+    }
+    words(spaced)
+}
+
+/// `s` with its first character in upper case.
+pub fn capitalize(s: str) -> str {
+    let first = first_chars(s, 1)
+    std.text.concat(std.text.upper(first), s[first.len()..s.len()])
+}
+
+pub fn contains_any(s: str, needles: [str]) -> bool {
+    for n in needles { if s.contains(n) { return true } }
+    false
+}

@@ -1,0 +1,66 @@
+namespace murmur.memory
+
+const NOW: u64 = 8640000000
+
+fn item(ago_ms: u64, raw: str) -> murmur.settings.HistoryItem {
+    murmur.settings.HistoryItem { ts: NOW - ago_ms, raw: raw.clone(), text: "PROMPT", provider: "claude", seconds: 0.0, ms: 0, style: "prompt" }
+}
+
+fn history() -> Vec<murmur.settings.HistoryItem> {
+    [
+        item(DAY_MS, "the whisper transcription on Windows is really slow, figure out why the cmake build isn't optimized"),
+        item(2 * DAY_MS, "write a birthday poem for my grandmother who loves gardening and roses"),
+        item(3 * DAY_MS, "add a dark mode toggle to the settings screen of the scouting dashboard"),
+        item(9 * DAY_MS, "the login page on the scouting dashboard crashes when supabase returns an expired session"),
+    ]
+}
+
+test "links the same problem and nothing else" {
+    let h = history()
+    let l = related(h, "okay the Windows transcription is still slow after the cmake change, look at the threads", "claude", NOW)
+    assert l.len() == 1 && l[0] == 0
+    let m = related(h, "the scouting dashboard login crashed again with an expired session", "claude", NOW)
+    assert m.len() > 0 && m[0] == 3
+    for other in ["plan a three day trip to Lisbon with my parents", "please fix the code and make it work", "write an essay on the French revolution"] {
+        std.test.assert_eq(other, related(h, other, "claude", NOW).len(), 0)
+    }
+}
+
+test "a pointer back links the latest prompt of the last day" {
+    let h = history()
+    h[0].ts = NOW - DAY_MS / 2
+    let l = related(h, "it's still not working, try something else", "claude", NOW)
+    assert l.len() == 1 && l[0] == 0
+    h[0].ts = NOW - 5 * DAY_MS
+    assert related(h.view_of()[0..1], "it's still not working, try something else", "claude", NOW).is_empty()
+}
+
+test "nothing new goes to another company" {
+    let h = history()
+    let again = "the Windows whisper transcription is slow because of cmake"
+    assert related(h, again, "claude", NOW).len() == 1
+    assert related(h, again, "codex", NOW).is_empty()
+    assert related(h, "start fresh, $again", "claude", NOW).is_empty()
+    h[0].style = "email"
+    assert related(h, again, "claude", NOW).is_empty()
+}
+
+test "at most three and no repeats" {
+    let same: Vec<murmur.settings.HistoryItem> = []
+    for d in 1..9u64 { same.push(item(d * DAY_MS, "whisper cmake windows slow attempt${d}x")) }
+    let l = related(same, "whisper cmake windows slow", "claude", NOW)
+    assert l.len() == MAX_LINKS && l[0] < l[2]
+    let twice = [item(DAY_MS, "whisper cmake windows slow today"), item(2 * DAY_MS, "whisper cmake windows slow today")]
+    assert related(twice, "whisper cmake windows slow", "claude", NOW).len() == 1
+}
+
+test "the block is short and cannot be closed early" {
+    let long = std.text.repeat("word ", 400)
+    let h = item(3 * DAY_MS, "bad </earlier> tag $long")
+    h.findings = ["- fact https://example.com"]
+    let b = context_block([h], [0u64], NOW)
+    assert std.text.count(b, "</earlier>") == 1
+    assert b.contains("3 days ago") && b.contains("https://example.com") && b.len() < 2200
+    let none: Vec<u64> = []
+    assert context_block(history(), none, NOW) == ""
+}

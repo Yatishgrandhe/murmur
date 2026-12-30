@@ -1,0 +1,276 @@
+/// App-aware writing: which app is in front when the shortcut is pressed and the writing style that
+/// fits it. Port of src-tauri/src/apps.rs; the tables are the same. What the Mac says about the app
+/// comes in as plain values; addresses and window titles are reduced here and never kept.
+namespace murmur.apps
+
+/// The app a dictation goes into.
+pub struct Front {
+    pub id: str = ""
+    pub name: str = ""
+    pub pid: i64 = 0
+    /// For a web browser: the page's host, lowercase, no "www.". Never the full address.
+    pub host: str = ""
+    /// The focused field is a one-line field (Subject, To, search).
+    pub single_line: bool = false
+    /// A terminal or editor whose window title shows an AI assistant running in it.
+    pub assistant: bool = false
+    /// What an app Murmur doesn't know says about itself: the addresses it opens and its category.
+    pub schemes: Vec<str> = []
+    pub category: str = ""
+}
+
+/// Style each context uses until the person changes it ("" = the main style).
+pub fn default_style(context: str) -> str {
+    match context { "chat" => "casual", "email" => "email", "code" => "clean", "ai" => "prompt", _ => "" }
+}
+
+/// `id` equals `pattern`, or starts with it when `pattern` ends in '.'; ASCII case doesn't count.
+priv fn id_matches(id: str, pattern: str) -> bool {
+    if !pattern.ends_with(".") { return std.text.eq_ignore_ascii_case(id, pattern) }
+    id.len() > pattern.len() && std.text.ascii_lower_str(id).starts_with(std.text.ascii_lower_str(pattern))
+}
+
+priv fn any_id(id: str, patterns: [str]) -> bool {
+    for p in patterns { if id_matches(id, p) { return true } }
+    false
+}
+
+/// A host matches itself and any subdomain ("slack.com" covers "acme.slack.com").
+priv fn any_host(h: str, sites: [str]) -> bool {
+    for s in sites { if h == s || h.ends_with(".$s") { return true } }
+    false
+}
+
+priv fn known_app(id: str) -> Option<str> {
+    if any_id(id, [
+        "com.tinyspeck.slackmacgap", "com.hnc.Discord", "com.hnc.DiscordPTB", "com.hnc.DiscordCanary",
+        "com.microsoft.teams2", "com.microsoft.teams", "net.whatsapp.WhatsApp", "desktop.WhatsApp",
+        "ru.keepcoder.Telegram", "com.tdesktop.Telegram", "com.apple.MobileSMS",
+        "org.whispersystems.signal-desktop", "com.facebook.archon", "com.google.Chat", "us.zoom.xos",
+        "com.skype.skype", "im.riot.app", "com.automattic.beeper.desktop", "com.tencent.xinWeChat",
+        "com.viber.osx", "Mattermost.Desktop", "chat.rocket", "org.zulip.zulip-electron",
+        "org.ferdium.ferdium-app"
+    ]) { return .Some("chat") }
+    if any_id(id, [
+        "com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail-Mac", "com.readdle.SparkDesktop",
+        "com.superhuman.electron", "org.mozilla.thunderbird", "it.bloop.airmail2", "com.mimestream.Mimestream",
+        "com.mailspring.mailspring", "io.canarymail.mac", "com.superhuman.mail", "ch.protonmail.desktop",
+        "notion.mail.id", "com.electron.shortwave", "com.fastmail.mac.Fastmail", "de.tutao.tutanota",
+        "com.missiveapp.osx", "com.frontapp.Front", "io.polymail.osx"
+    ]) { return .Some("email") }
+    if any_id(id, [
+        "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92",
+        "com.exafunction.windsurf", "com.apple.dt.Xcode", "com.jetbrains.", "com.google.android.studio",
+        "dev.zed.Zed", "dev.zed.Zed-Preview", "com.sublimetext.4", "com.panic.Nova", "com.barebones.bbedit",
+        "com.macromates.TextMate", "com.linear", "com.apple.Terminal", "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "com.github.wez.wezterm",
+        "org.alacritty", "co.zeit.hyper", "org.tabby", "com.raphaelamorim.rio", "com.cmuxterm.app", "com.trae.app",
+        "dev.kiro.desktop", "com.google.antigravity"
+    ]) { return .Some("code") }
+    if any_id(id, [
+        "com.openai.chat", "com.anthropic.claudefordesktop", "com.openai.codex", "ai.perplexity.mac",
+        "ai.perplexity.macv3", "com.t3tools.t3code", "com.conductor.app", "com.electron.ollama",
+        "ai.elementlabs.lmstudio", "app.msty.app"
+    ]) { return .Some("ai") }
+    if any_id(id, [
+        "com.apple.Notes", "notion.id", "md.obsidian", "com.apple.iWork.Pages", "com.microsoft.Word",
+        "net.shinyfrog.bear", "com.microsoft.onenote.mac", "com.craft.CraftDocs", "com.lukilabs.lukiapp",
+        "com.electron.logseq", "com.ulyssesapp.mac", "com.evernote.Evernote"
+    ]) { return .Some("docs") }
+    .None
+}
+
+pub fn is_browser(id: str) -> bool {
+    any_id(id, [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.",
+        "org.chromium.Chromium", "com.microsoft.edgemac", "com.microsoft.edgemac.", "com.brave.Browser",
+        "com.brave.Browser.", "company.thebrowser.Browser", "company.thebrowser.dia", "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly", "com.operasoftware.Opera",
+        "com.operasoftware.Opera.", "com.vivaldi.Vivaldi", "com.kagi.kagimacOS", "app.zen-browser.zen",
+        "com.openai.atlas", "ai.perplexity.comet", "com.sigmaos.sigmaos.macos"
+    ])
+}
+
+/// Terminal titles name the running program, so a bare "claude" there means the assistant.
+priv fn is_terminal(id: str) -> bool {
+    any_id(id, [
+        "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty",
+        "net.kovidgoyal.kitty", "com.github.wez.wezterm", "org.alacritty", "co.zeit.hyper", "org.tabby",
+        "com.raphaelamorim.rio", "com.cmuxterm.app"
+    ])
+}
+
+pub fn context_of_host(host: str) -> Option<str> {
+    let h = normal_host(host)
+    if h.is_empty() { return .None }
+    if any_host(h, [
+        "slack.com", "discord.com", "web.whatsapp.com", "web.telegram.org", "messenger.com", "teams.microsoft.com",
+        "teams.live.com", "teams.cloud.microsoft", "chat.google.com", "messages.google.com", "app.element.io",
+        "web.skype.com", "app.zoom.us", "app.mattermost.com", "instagram.com"
+    ]) { return .Some("chat") }
+    if any_host(h, [
+        "mail.google.com", "inbox.google.com", "outlook.live.com", "outlook.office.com", "outlook.office365.com",
+        "outlook.cloud.microsoft", "mail.yahoo.com", "mail.proton.me", "mail.protonmail.com", "app.fastmail.com",
+        "app.hey.com", "mail.zoho.com", "mail.superhuman.com", "mail.aol.com", "mail.notion.so",
+        "app.shortwave.com", "app.tuta.com", "mail.missiveapp.com", "app.frontapp.com"
+    ]) { return .Some("email") }
+    if any_host(h, [
+        "github.com", "github.dev", "gitlab.com", "bitbucket.org", "vscode.dev", "replit.com", "codesandbox.io",
+        "csb.app", "stackblitz.com", "colab.research.google.com", "linear.app", "stackoverflow.com"
+    ]) { return .Some("code") }
+    if any_host(h, [
+        "chatgpt.com", "chat.openai.com", "claude.ai", "gemini.google.com", "aistudio.google.com",
+        "notebooklm.google.com", "perplexity.ai", "copilot.microsoft.com", "chat.mistral.ai", "chat.deepseek.com",
+        "grok.com", "poe.com", "meta.ai", "huggingface.co", "v0.dev", "v0.app", "lovable.dev", "bolt.new"
+    ]) { return .Some("ai") }
+    if any_host(h, [
+        "docs.google.com", "keep.google.com", "notion.so", "notion.site", "notion.com", "coda.io", "quip.com",
+        "paper.dropbox.com", "craft.do", "hackmd.io", "evernote.com", "onenote.com", "sharepoint.com",
+        "onedrive.live.com"
+    ]) { return .Some("docs") }
+    .None
+}
+
+priv fn normal_host(host: str) -> str {
+    let h = std.text.ascii_lower_str(murmur.text.trim(host))
+    while h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    if h.starts_with("www.") { h[4..h.len()].clone() } else { h }
+}
+
+/// The part of `s` before the first of `ends`.
+priv fn until(s: str, ends: [str]) -> str {
+    let cut = s.len()
+    for e in ends { if murmur.text.find_from(s, e, 0) is .Some(i) { cut = std.num.min(cut, i) } }
+    s[0..cut].clone()
+}
+
+/// The host of an http(s) address, or "" for anything else. Everything after the host is dropped.
+pub fn host_of_url(url: str) -> str {
+    let u = murmur.text.trim(url)
+    let at = match murmur.text.find_from(u, "://", 0) { .Some(i) => i, .None => { return "" } }
+    let scheme = std.text.ascii_lower_str(u[0..at].clone())
+    if scheme != "http" && scheme != "https" { return "" }
+    let authority = until(u[at + 3..u.len()], ["/", "?", "#"])
+    while murmur.text.find_from(authority, "@", 0) is .Some(i) { authority = authority[i + 1..authority.len()].clone() }
+    let host = until(authority, [":"])
+    if host.is_empty() { return "" }
+    for i in 0..host.len() {
+        let b = std.text.byte(host, i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46
+        if !ok { return "" }
+    }
+    normal_host(host)
+}
+
+/// The host in a browser's address bar, which may lack the scheme. Search terms give "".
+pub fn host_of_address(text: str) -> str {
+    let t = murmur.text.trim(text)
+    if t.is_empty() || murmur.text.words(t).len() != 1 { return "" }
+    if t.contains("://") { return host_of_url(t) }
+    let host = host_of_url("https://$t")
+    if host.contains(".") { host } else { "" }
+}
+
+/// Murmur itself, either version: never a dictation target.
+pub fn is_own(id: str) -> bool { any_id(id, ["app.murmur.dictation", "app.murmur.blood"]) }
+
+priv fn claims(schemes: [str], list: [str]) -> bool {
+    for s in schemes { for w in list { if std.text.eq_ignore_ascii_case(s, w) { return true } } }
+    false
+}
+
+/// What an unknown app says it is: a mail client opens "mailto:", a messenger opens a messaging
+/// address. Browsers open those and more, so anything that opens web pages is judged by its
+/// developer-tools category only.
+priv fn context_from_info(schemes: [str], category: str) -> Option<str> {
+    if !claims(schemes, ["http", "https"]) {
+        if claims(schemes, ["mailto"]) { return .Some("email") }
+        if claims(schemes, ["imessage", "sms", "im", "xmpp"]) || category == "public.app-category.social-networking" { return .Some("chat") }
+    }
+    if category == "public.app-category.developer-tools" { .Some("code") } else { .None }
+}
+
+/// The writing context of the app in front, or of the site when it is a browser.
+pub fn context_of(app: Front) -> Option<str> {
+    let id = murmur.text.trim(app.id)
+    if id.is_empty() || is_own(id) { return .None }
+    if is_browser(id) { return context_of_host(app.host) }
+    if app.assistant { return .Some("ai") }
+    if known_app(id) is .Some(c) { return .Some(c) }
+    context_from_info(app.schemes, app.category)
+}
+
+/// Whether a window title shows an AI assistant running in it. A whole part of the title must be
+/// the assistant's name, so a file that only mentions one doesn't count.
+pub fn title_shows_assistant(id: str, title: str) -> bool {
+    let terminal = is_terminal(id)
+    // Claude Code titles a terminal "✳ <topic>"
+    if terminal && murmur.text.trim(title).starts_with("✳") { return true }
+    let flat = title.clone()
+    for cut in ["—", "–", "|", "·", "◂", ":", " - "] { flat = flat.replace(cut, "\n") }
+    for raw in murmur.text.lines(flat) {
+        let part = std.text.lower(murmur.text.trim(raw))
+        while !part.is_empty() {
+            // a leading status mark: "✳ claude code", "⠂ aider"
+            let d = std.text.decode_char(part, 0)
+            if std.text.is_alphanumeric(d.c) || d.c == '(' { break }
+            part = part[d.len..part.len()].clone()
+        }
+        if part == "claude code" || part == "gemini cli" || part == "codex cli" { return true }
+        if !terminal { continue }
+        let words = murmur.text.words(part)
+        if words.is_empty() { continue }
+        for p in ["claude", "codex", "aider", "gemini", "opencode"] {
+            if part.ends_with("($p)") || (words[0] == p && (words.len() == 1 || words[1].starts_with("-"))) { return true }
+        }
+    }
+    false
+}
+
+/// The style for a dictation into `app`: the context's own when app-aware styles are on, else the main one.
+pub fn style_for(s: murmur.settings.Settings, app: Front) -> str {
+    if !s.app_styles { return s.style.clone() }
+    let ctx = match context_of(app) { .Some(c) => c, .None => { return s.style.clone() } }
+    let chosen = s.context_styles.lookup_str(ctx) ?? default_style(ctx)
+    let style = if chosen.is_empty() || chosen == "main" || (chosen == "custom" && murmur.text.trim(s.custom_prompt).is_empty()) { s.style.clone() } else { chosen }
+    // a Subject, To or search box gets no greeting, sign-off or prompt structure
+    if app.single_line && ctx == "email" && (style == "email" || style == "prompt") { "clean" } else { style }
+}
+
+/// What the pill shows about where the text is going: "Email · Mail".
+pub fn target_label(front: Front, style: str) -> Option<str> {
+    let kind = if style == "edit" { "Editing" } else if style == "prompt" { "Prompt" } else {
+        match context_of(front) ?? "" {
+            "email" => "Email", "chat" => "Chat", "code" => "Code", "docs" => "Notes", "ai" => "AI"
+            _ => { return .None }
+        }
+    }
+    let name = front.name.clone()
+    .Some(if name.is_empty() { kind } else { "$kind · $name" })
+}
+
+/// What has the keyboard, as far as the Mac says.
+pub struct Focus {
+    /// "nothing" (the app says so), "unreadable", or "element"
+    pub state: str = "unreadable"
+    pub role: str = ""
+    /// 1 yes, 0 no, -1 not said
+    pub editable: i64 = -1
+    pub selection_settable: bool = false
+    /// "finder", "web" (browser, Electron, Catalyst: their answers are late or approximate) or "native"
+    pub app: str = "native"
+}
+
+/// False only when there is certainly nowhere to type: the Finder, or a native app with a control
+/// such as a button focused. Anything doubtful pastes.
+pub fn can_type(f: Focus) -> bool {
+    let nowhere = f.app != "web"
+    if f.state == "nothing" { return f.app != "finder" }
+    if f.state != "element" || f.editable == 1 { return true }
+    let role = f.role.clone()
+    if role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSearchField" { return f.editable != 0 || !nowhere }
+    if f.selection_settable { return true }
+    // not lists, tables or cells: pasting into a spreadsheet's selected cell works
+    let control = murmur.text.contains_any(" AXButton AXCheckBox AXRadioButton AXPopUpButton AXMenuButton AXImage AXMenuItem AXLink AXSlider ", [" $role "])
+    if f.app == "finder" || control { !nowhere } else { true }
+}

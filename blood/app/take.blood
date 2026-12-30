@@ -1,0 +1,586 @@
+/// A dictation: shortcut down, microphone and rewriter start; shortcut up (or quiet, hands-free),
+/// the words are transcribed, rewritten and pasted into the app that was in front. Port of
+/// src-tauri/src/lib.rs.
+namespace murmur_app
+
+priv const MIC_LOST: str = "The microphone dropped out partway, so only what it heard before that was captured."
+
+pub fn tell_page(win: str, name: str, json: str) needs { MacSys } { let _ = call(Cmd { op: "emit", win: win.clone(), name: name.clone(), text: json.clone() }) }
+
+/// Shows a state on the pill (and in the menu). Final ones are dismissed from here: a page's own
+/// timers can be held back while it is behind other windows.
+pub fn App.show(mut a: App, phase: str, text: str, detail: str, hands_free: bool) needs { MacSys } {
+    a.seq += 1
+    let active = murmur.flow.is_active(phase)
+    if active != murmur.flow.is_active(a.phase) {
+        let _ = call(Cmd { op: "pill_clicks", flag: active })
+        let _ = call(Cmd { op: "menu", name: "dictate", text: if active { "Stop Dictation" } else { "Start Dictation" } })
+    }
+    a.phase = phase.clone()
+    if murmur.flow.linger_ms(phase, detail) is .Some(ms) { a.after(ms, .Dismiss, a.seq) }
+    let research = if phase == "listening" && a.take.research_offered { "${a.take.research ?? false}" } else { "null" }
+    tell_page("", "phase", "{\"phase\":${j(phase)},\"text\":${jn(text)},\"detail\":${jn(detail)},\"hands_free\":$hands_free,\"research\":$research}")
+}
+
+pub fn App.chime(a: App, kind: str) needs { MacSys } { if a.settings.sounds { let _ = call(Cmd { op: "chime", text: kind.clone() }) } }
+
+pub fn App.on_press(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    match a.mode {
+        .Idle => a.begin(false, .None, [])
+        .HandsFree => a.finish()
+        _ => ()
+    }
+}
+
+pub fn App.on_release(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Holding { return }
+    let held = now() - a.take.started
+    if murmur.flow.release_goes_hands_free(held, a.take.ears.spoke()) {
+        // held a while: a quick "yes" may have been missed by the meter, so never throw this take away
+        a.take.keep_quiet = held >= 700
+        a.mode = .HandsFree
+        let label = murmur.apps.target_label(a.take.front, a.take.settings.style) ?? ""
+        a.show("listening", "", label, true)
+    } else { a.finish() }
+}
+
+/// The stop button, the menu, or Esc while processing.
+pub fn App.stop(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.report("stop", j("${a.mode}"))
+    match a.mode {
+        .Holding | .HandsFree => a.finish()
+        .Processing => a.abandon()
+        .Idle => ()
+    }
+}
+
+/// Esc: before the key is let go nothing is kept; after that it is the stop button.
+pub fn App.on_escape(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } { if a.mode == .Processing { a.abandon() } else { a.cancel("Cancelled") } }
+
+/// The app in front, as far as it can be told in a moment.
+priv fn front_app(s: murmur.settings.Settings) -> murmur.apps.Front needs { MacSys } {
+    let o = call(Cmd { op: "front" })
+    let f = murmur.apps.Front { id: o.id, name: o.name, pid: o.pid, schemes: o.schemes, category: o.category }
+    if f.pid == 0 || !s.app_styles { return f }
+    let browser = murmur.apps.is_browser(f.id)
+    let m = call(Cmd { op: "front_more", n: f.pid, flag: browser, text: "title" })
+    f.single_line = m.single_line
+    if browser {
+        for u in m.urls {
+            let h = murmur.apps.host_of_url(u)
+            if h.is_empty() { h = murmur.apps.host_of_address(u) }
+            if !h.is_empty() { f.host = h; break }
+        }
+    } else { f.assistant = murmur.apps.title_shows_assistant(f.id, m.title) }
+    f
+}
+
+/// Starts a take. `lead` is what the wake word's microphone has heard of it so far, at 16 kHz.
+pub fn App.begin(mut a: App, hands_free: bool, move wake: Option<WakeTake>, move lead: Vec<f32>) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let t0 = now()
+    a.run += 1
+    // record first, look around after: finding the app in front takes long enough to lose a word
+    let early = a.mic_ok && !a.mic_on && wake.is_none()
+    if early { a.open_microphone() }
+    let mic_ms = now() - t0
+    let s = a.settings.clone()
+    // the app the text will go into decides the style (before the rewriter starts with it)
+    let front = if a.trial.app.is_empty() { front_app(s) } else { murmur.apps.Front { id: a.trial.app.clone(), name: "Test" } }
+    s.style = murmur.apps.style_for(s, front)
+    let p = call(Cmd { op: "permissions" })
+    // "Hey Murmur, tell John I'm late" is a dictation, not an instruction for text left selected
+    let by_wake = wake.is_some()
+    let command = if wake is .Some(w) { !w.rest.is_empty() } else { false }
+    let selection = if !command && s.voice_edit && s.provider != "off" && p.accessibility { call(Cmd { op: "selection" }).text } else { "" }
+    if !murmur.text.trim(selection).is_empty() { s.style = "edit" } else { selection = "" }
+    if !a.trial.on && !by_wake {
+        // permissions are only asked for in the setup window, after explaining them
+        let missing = if p.mic != "granted" { "Murmur needs the microphone. Finish setup in the Murmur window." }
+            else if a.engine_for(s) == "system" && p.speech != "granted" { "Murmur needs speech recognition. Finish setup in the Murmur window." }
+            else { "" }
+        if !missing.is_empty() {
+            if early { a.release_microphone() }
+            a.trouble(missing)
+            a.mode = .Idle
+            a.show("error", "", missing, false)
+            show_main("setup")
+            return
+        }
+    }
+    let offered = s.style == "prompt" && s.research != "off" && murmur.research.available(s.provider)
+    let ears = murmur.endpoint.EndOfSpeech.with_pause(s.end_pause_ms.to_f32())
+    if command { ears.assume_spoke() } // going quiet now is enough to finish
+    let label = murmur.apps.target_label(front, s.style) ?? ""
+    a.report("target_app", "{\"context\":${jn(murmur.apps.context_of(front) ?? "")},\"style\":${j(s.style)},\"wake\":$by_wake,\"selection_chars\":${murmur.text.char_count(selection)}}")
+    a.take = Take { run: a.run, open: true, front, settings: s, selection, wake, ears, started: t0, metered: t0, research_offered: offered, samples: lead }
+    a.mode = if hands_free { .HandsFree } else { .Holding }
+    let _ = call(Cmd { op: "pill", flag: true })
+    a.show("listening", "", label, hands_free)
+    a.chime("start")
+    if p.mic == "granted" { a.mic_ok = true }
+    if !early && (by_wake || a.mic_on) {
+        // the wake word's microphone goes on into this take
+        if !by_wake { drain_microphone(); a.take.rate = a.mic_rate }
+        a.last_audio = now()
+    } else {
+        if !early { a.open_microphone() }
+        if a.mic_on { a.take.rate = a.mic_rate } else {
+            let why = a.mic_name.clone()
+            return a.fail_take(why)
+        }
+    }
+    if !a.trial.on { let _ = call(Cmd { op: "escape", flag: true }) }
+    a.only_after(100, .Watch, a.run)
+    // the rewriter starts now, so its start-up overlaps with speaking
+    let ai = try { a.start_ai(a.take.settings.clone(), .Take, a.run)? } catch { murmur.reply.Failed { message } => { a.take.ai_error = message; 0 } }
+    a.take.ai = ai
+    if a.engine_for(a.take.settings) == "chatgpt" { a.warm_chatgpt() }
+    a.report("press", "{\"provider\":${j(a.take.settings.provider)},\"voice\":${j(a.engine_for(a.take.settings))},\"accessibility\":${p.accessibility},\"mic_ms\":$mic_ms,\"start_ms\":${now() - t0}}")
+}
+
+priv fn drain_microphone() needs { MacSys } {
+    let x = Vec.filled<f32>(48000, 0.0)
+    let n: u64 = 1
+    while n > 0 { if MacSys.audio(mut x, mut n) != 0 { return } }
+}
+
+/// `mic_on` says whether it worked; if not, `mic_name` says why.
+pub fn App.open_microphone(mut a: App) needs { MacSys } {
+    a.heard_any = false
+    a.last_audio = now()
+    if a.trial.on {
+        a.mic_on = true
+        a.mic_rate = a.trial.rate
+        a.mic_name = "test clip"
+        a.trial.played = 0
+        a.trial.played_from = now()
+        a.only_after(33, .Replay, 0)
+        return
+    }
+    let o = call(Cmd { op: "mic", flag: true })
+    a.mic_on = o.error.is_empty()
+    a.mic_rate = o.n.to_u32()
+    a.mic_name = if a.mic_on { o.text } else { o.error }
+}
+
+/// Off, unless the wake word still needs it.
+pub fn App.release_microphone(mut a: App) needs { MacSys } {
+    if a.wake_wanted() { return }
+    if !a.trial.on { let _ = call(Cmd { op: "mic" }) }
+    a.mic_on = false
+}
+
+/// Everything the microphone has sent since the last time.
+pub fn App.on_mic(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let x = Vec.filled<f32>(4800, 0.0)
+    let got: Vec<f32> = []
+    let n: u64 = 1
+    while n > 0 {
+        if MacSys.audio(mut x, mut n) != 0 { break }
+        for i in 0..n { got.push(x[i]) }
+    }
+    if !got.is_empty() { a.on_samples(got) }
+}
+
+pub fn App.on_samples(mut a: App, x: Vec<f32>) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.last_audio = now()
+    a.heard_any = true
+    if a.mode == .Holding || a.mode == .HandsFree {
+        a.take.level = murmur.audio.smooth(a.take.level, murmur.audio.loudness(x))
+        if a.take.rate == a.mic_rate { a.take.samples.append_copy(x) } else { a.take.samples.append_copy(murmur.audio.resample_to_16k(x, a.mic_rate)) }
+        a.meter()
+    } else if a.mode == .Idle && a.settings.wake_word { a.wake_listen(murmur.audio.resample_to_16k(x, a.mic_rate)) }
+}
+
+/// The level on the pill, and whether the person has finished talking.
+pub fn App.meter(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let t = now()
+    let dt = (t - a.take.metered).to_f32()
+    a.take.metered = t
+    tell_page("overlay", "level", std.json.encode(a.take.level))
+    // while the shortcut is held only listen; hands-free, stop once they've spoken and gone quiet
+    if a.mode != .HandsFree { a.take.ears.observe(a.take.level, dt); return }
+    let verdict = a.take.ears.push(a.take.level, dt)
+    let quiet = a.take.ears.quiet_fraction()
+    // the ring on the stop button; 0 is sent once, when speech resumes
+    if a.take.ring || quiet > 0.0 { tell_page("overlay", "quiet", std.json.encode(quiet)) }
+    a.take.ring = quiet > 0.0
+    match verdict {
+        .Listening => ()
+        .Finished => a.finish()
+        .NeverSpoke => {
+            if a.take.keep_quiet { a.finish() }
+            else if a.take.wake.is_some() { a.cancel("Didn't hear anything") }
+            else { a.cancel("No speech heard. Check Murmur's microphone permission.") }
+        }
+    }
+}
+
+/// Ten times a second while listening: a microphone that stops sending must not leave the meter up
+/// or the take open.
+pub fn App.watch(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Holding && a.mode != .HandsFree { return }
+    let silent = now() - a.last_audio
+    if a.trial.fault == "mic_drop" && now() - a.take.started > 2500 { silent = 60000; a.mic_on = false }
+    if murmur.audio.dropped_out(a.heard_any, silent) {
+        a.take.lost = true
+        // the wake word would go on with the same dead microphone
+        if !a.trial.on { let _ = call(Cmd { op: "mic" }) }
+        a.mic_on = false
+        return a.finish()
+    }
+    if silent > 130 {
+        a.take.level = murmur.audio.smooth(a.take.level, 0.0)
+        a.meter()
+    }
+    a.only_after(100, .Watch, a.run)
+}
+
+/// Ends listening and starts on what was said.
+pub fn App.finish(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Holding && a.mode != .HandsFree { return }
+    a.mode = .Processing
+    a.take.ended = now()
+    let live = a.mic_on && !a.trial.on
+    a.release_microphone()
+    if live { a.last_words() }
+    a.chime("stop")
+    let raw = std.mem.take(mut a.take.samples)
+    let zeros = !raw.is_empty()
+    for v in raw { if v != 0.0 { zeros = false; break } }
+    if zeros { return a.fail_take("Microphone is blocked. Allow Murmur in System Settings › Privacy & Security › Microphone.") }
+    a.take.audio = murmur.audio.resample_to_16k(raw, a.take.rate)
+    a.take.seconds = a.take.audio.len().to_f32() / 16000.0
+    let speech = murmur.audio.has_speech(a.take.audio)
+    a.report("audio", "{\"seconds\":${std.json.encode(a.take.seconds)},\"speech\":$speech,\"device\":${j(a.mic_name)},\"prepare_ms\":${now() - a.take.ended}}")
+    if !speech {
+        if a.take.lost { return a.fail_take("The microphone stopped sending audio before anything was said. Check that it is connected.") }
+        a.drop_ai(a.take.ai)
+        a.show("idle", "", "Didn't catch that", false)
+        return a.close_take()
+    }
+    // from here the words are on disk until they are delivered
+    a.stashes += 1
+    a.take.kept = try { murmur_store.stash(a.places.data, wall_ms(), a.stashes, a.take.audio)? } catch { std.sys.IoError { .. } => "" }
+    if a.trial.fault == "quit" { a.trial.done = true; a.quit = true; return }
+    a.show("transcribing", "", "", false)
+    let vocab = a.take.settings.dictionary.clone()
+    if a.take.wake is .Some(w) { vocab.push(w.phrase.clone()) } // so the phrase is recognised again, and removed
+    let engine = a.engine_for(a.take.settings)
+    a.hear(.Take, a.take.run, engine, a.take.audio.clone(), vocab, a.take.settings.language.clone(), "")
+}
+
+/// What arrived between the last event and the microphone stopping.
+pub fn App.last_words(mut a: App) needs { MacSys } {
+    let x = Vec.filled<f32>(4800, 0.0)
+    let got: Vec<f32> = []
+    let n: u64 = 1
+    while n > 0 {
+        if MacSys.audio(mut x, mut n) != 0 { break }
+        for i in 0..n { got.push(x[i]) }
+    }
+    if got.is_empty() { return }
+    if a.take.rate == a.mic_rate { a.take.samples.append_copy(got) } else { a.take.samples.append_copy(murmur.audio.resample_to_16k(got, a.mic_rate)) }
+}
+
+/// Back to idle; the take's memory is given back.
+pub fn App.close_take(mut a: App) needs { MacSys } {
+    a.mode = .Idle
+    a.take = Take {}
+    if !a.trial.on { let _ = call(Cmd { op: "escape" }) }
+    a.wake_ear.reset()
+    a.only_after(50, .Wake, 0)
+}
+
+/// Shows why nothing came of the take. Its recording, if there is one, is tried again in a minute.
+pub fn App.fail_take(mut a: App, why: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.trouble(why)
+    a.release_microphone()
+    a.drop_ai(a.take.ai)
+    a.drop_search(a.take.search)
+    let msg = why.clone()
+    if !a.take.kept.is_empty() {
+        murmur_store.failed(a.take.kept)
+        a.only_after(60000, .Recover, 0)
+        msg.push(" Your recording is kept and will go to History shortly.")
+    }
+    a.chime("error")
+    a.show("error", "", msg, false)
+    a.close_take()
+}
+
+/// Ends listening without keeping anything.
+pub fn App.cancel(mut a: App, msg: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Holding && a.mode != .HandsFree { return }
+    a.run += 1
+    a.release_microphone()
+    a.drop_ai(a.take.ai)
+    a.report("cancel", "null")
+    a.show("idle", "", msg, false)
+    a.close_take()
+}
+
+/// Stopped while it was being transcribed or written: nothing is typed, but the words go to History.
+pub fn App.abandon(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Processing { return }
+    if a.take.pasting { a.take.send = false; return } // the text is already on its way; only Return isn't
+    a.run += 1
+    a.drop_ai(a.take.ai)
+    a.drop_search(a.take.search)
+    let t = std.mem.replace(mut a.take, Take {})
+    a.show("idle", "", "Stopped", false)
+    a.close_take()
+    if t.raw.is_empty() { a.stopped.push(t) } else { a.keep_stopped(t) }
+}
+
+/// Words of a stopped take, marked as such. A spoken edit instruction isn't worth finding again.
+pub fn App.keep_stopped(mut a: App, move t: Take) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let gone = t.raw.is_empty() || t.settings.style == "edit"
+    if gone { murmur_store.delivered(t.kept); return }
+    let from = if t.front.name.is_empty() { "Stopped" } else { "${t.front.name} (stopped)" }
+    a.save_item(murmur.settings.HistoryItem { ts: wall_ms(), raw: t.raw.clone(), text: t.raw.clone(), provider: "off", seconds: t.seconds, ms: now() - t.ended, app: from, style: t.settings.style.clone() }, t.kept)
+    ()
+}
+
+/// Puts an item on top of History and on disk, then lets go of its recording. "" when it worked.
+pub fn App.save_item(mut a: App, move item: murmur.settings.HistoryItem, kept: str) -> str needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    try { a.history.insert(0, item)? } catch { std.NotFound => () }
+    a.history.truncate(500)
+    let problem = a.write_history()
+    if problem.is_empty() { murmur_store.delivered(kept) } else {
+        // the recording stays on disk until History does
+        a.trouble("history: $problem")
+        a.unsaved = true
+        if !kept.is_empty() {
+            murmur_store.failed(kept)
+            a.held.push(kept.replace("/pending-", "/failed-"))
+        }
+        a.only_after(60000, .Recover, 0)
+    }
+    tell_page("main", "history-changed", "null")
+    problem
+}
+
+/// "" when History is on disk, with everything it shows.
+pub fn App.write_history(mut a: App) -> str needs { std.sys.Fs } {
+    if a.trial.fault == "disk_full" { return "Injected failure" }
+    try { murmur_store.save_history(a.places.data, a.history.clone())? } catch { std.sys.IoError { kind, .. } => { return "$kind" } }
+    a.unsaved = false
+    for p in std.mem.take(mut a.held) { murmur_store.delivered(p) }
+    ""
+}
+
+/// The words of the take, or why there are none.
+pub fn App.got_words(mut a: App, heard: str, error: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if !error.is_empty() { return a.fail_take(error) }
+    if a.take.wake is .Some(w) {
+        if murmur.wake.match_wake(heard, w.phrase).is_some() { let words = murmur.wake.strip_wake(heard, w.phrase); return a.use_words(words) }
+        // the phrase wasn't recognised this time: join what the wake check heard after it to a
+        // transcript of everything said since
+        if w.lead < a.take.audio.len() {
+            let since = a.take.audio[w.lead..].to_vec()
+            if murmur.audio.has_speech(since) {
+                let s = a.take.settings.clone()
+                let engine = a.engine_for(s)
+                return a.hear(.SinceWake, a.take.run, engine, since, s.dictionary.clone(), s.language.clone(), "")
+            }
+        }
+        let rest = w.rest.clone()
+        return a.use_words(rest)
+    }
+    a.use_words(heard)
+}
+
+pub fn App.got_since(mut a: App, heard: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let rest = if a.take.wake is .Some(w) { w.rest.clone() } else { "" }
+    a.use_words(murmur.text.trim("$rest $heard"))
+}
+
+pub fn App.use_words(mut a: App, heard: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let raw = murmur.rewrite.apply_voice_commands(heard)
+    if raw.is_empty() {
+        a.drop_ai(a.take.ai)
+        murmur_store.delivered(a.take.kept)
+        a.show("idle", "", "Didn't catch that", false)
+        return a.close_take()
+    }
+    a.take.raw = raw.clone()
+    a.take.used = a.take.settings.provider.clone()
+    if a.take.lost { a.take.note = MIC_LOST }
+    let editing = !a.take.selection.is_empty()
+    if !editing {
+        // a snippet's phrase said on its own: its saved text, no AI involved
+        if murmur.snippets.matching(a.take.settings.snippets, raw) is .Some(text) {
+            a.drop_ai(a.take.ai)
+            a.take.settings.style = "snippet"
+            a.take.used = "snippet"
+            return a.deliver(text)
+        }
+        if a.take.settings.voice_send && murmur.snippets.may_send(murmur.apps.context_of(a.take.front)) {
+            let split = murmur.snippets.split_send(raw)
+            a.take.send = split.send
+            a.take.raw = split.text
+        }
+    }
+    a.write_it()
+}
+
+/// Hands the words to the rewriter, unless there is nothing to rewrite.
+pub fn App.write_it(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let s = a.take.settings.clone()
+    let raw = a.take.raw.clone()
+    let label = murmur.rewrite.provider_label(s.provider)
+    if s.style == "edit" {
+        if a.take.ai == 0 { return a.edit_failed(if a.take.ai_error.is_empty() { "no AI is set up." } else { a.take.ai_error.clone() }) }
+        a.show("rewriting", raw, "edit:$label", false)
+        return a.ask_ai(a.take.ai, murmur.rewrite.edit_message(a.take.selection, raw))
+    }
+    if a.take.ai == 0 {
+        a.take.used = "off"
+        a.take.warning = a.take.ai_error.clone()
+        return a.deliver(raw)
+    }
+    if murmur.settings.translate_to(s).is_none() {
+        if murmur.rewrite.trivial(raw, s.style) is .Some(t) { a.drop_ai(a.take.ai); return a.deliver(t) }
+    }
+    let prompt = s.style == "prompt"
+    let wall = wall_ms()
+    let links: Vec<u64> = if prompt && s.link_context { murmur.memory.related(a.history, raw, s.provider, wall) } else { [] }
+    a.take.linked = links.len()
+    a.take.asked = (a.take.research ?? false) || murmur.research.asked_for(raw)
+    let research = prompt && murmur.research.available(s.provider) && murmur.research.wanted(s, a.take.research, raw)
+    if research {
+        let earlier: Option<str> = if links.is_empty() { .None } else { .Some(a.history[links[0]].raw.clone()) }
+        a.start_search(murmur.research.message(raw, earlier))
+    }
+    if prompt { a.report("prompt", "{\"linked\":${links.len()},\"link_ms\":${wall_ms() - wall},\"research\":$research}") }
+    let used = if links.is_empty() { "" } else { ", using ${links.len()} earlier prompt${if links.len() == 1 { "" } else { "s" }}" }
+    a.show("rewriting", raw, if prompt { "prompt:$label$used" } else { label.clone() }, false)
+    let earlier = if links.is_empty() { "" } else { murmur.memory.context_block(a.history, links, wall) }
+    a.ask_ai(a.take.ai, murmur.rewrite.message(s.style, raw, earlier, research))
+}
+
+/// What the rewriter answered.
+pub fn App.got_rewrite(mut a: App, text: str, error: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.take.ai = 0
+    let s = a.take.settings.clone()
+    let raw = a.take.raw.clone()
+    if s.style == "edit" {
+        if !error.is_empty() { return a.edit_failed(error) }
+        let t = murmur.rewrite.scrub(text, "${a.take.selection}\n$raw")
+        if murmur.text.trim(t).is_empty() { return a.edit_failed("") }
+        return a.deliver(t)
+    }
+    if !error.is_empty() {
+        a.take.warning = error.clone()
+        a.take.used = "off"
+        a.drop_search(a.take.search) // no prompt to put the findings under
+        a.take.search = 0
+        return a.deliver(raw)
+    }
+    let t = murmur.rewrite.scrub_as(text, raw, murmur.settings.translate_to(s).is_some())
+    // questions off, or "no questions" said aloud: no question line, whatever the model wrote
+    if s.style == "prompt" && (!s.prompt_questions || murmur.rewrite.forbids_questions(raw)) { t = murmur.rewrite.strip_questions(t) }
+    a.take.text = t
+    a.take.written = true
+    if a.take.search != 0 { a.show("researching", "", "", false) } else { a.with_findings() }
+}
+
+/// The search ended: its findings, or why there are none.
+pub fn App.got_findings(mut a: App, move found: Vec<str>, error: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.take.search = 0
+    if !error.is_empty() { a.take.warning = "No research in this prompt: $error." }
+    else if found.is_empty() && !a.take.skipped && a.take.asked { a.take.warning = "Research found nothing useful, so this is the prompt alone." }
+    a.take.findings = found
+    if a.take.written { a.with_findings() }
+}
+
+pub fn App.with_findings(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } { a.deliver(murmur.research.attach(a.take.text, a.take.findings)) }
+
+/// The pill's Skip button: the prompt without waiting for the search.
+pub fn App.skip_research(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Processing || a.take.search == 0 { return }
+    a.take.skipped = true
+    a.drop_search(a.take.search)
+    a.got_findings([], "")
+}
+
+/// Never type the instruction over the selection: say why it is unchanged.
+pub fn App.edit_failed(mut a: App, why: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let msg = if why.is_empty() { "The AI returned nothing, so the selection wasn't changed." } else { "Couldn't edit the selection: $why" }
+    murmur_store.delivered(a.take.kept)
+    a.take.kept = ""
+    a.fail_take(msg)
+}
+
+/// The final text: into the app the dictation began in, or on the clipboard when that can't be done.
+pub fn App.deliver(mut a: App, text: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.take.text = text.clone()
+    a.take.warning = murmur.flow.join_notes(a.take.warning, a.take.note)
+    if a.trial.on && !a.trial.paste { return a.record() } // don't type into whatever happens to be in front
+    if !call(Cmd { op: "permissions" }).accessibility { return a.copy_instead() }
+    // rewriting takes a moment and the person may have switched apps: bring back the one they spoke into
+    let _ = call(Cmd { op: "prepare", id: a.take.run, n: a.take.front.pid, flag: murmur.apps.is_browser(a.take.front.id) })
+}
+
+/// Nowhere to type: the text goes on the clipboard and the pill says so.
+pub fn App.copy_instead(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.take.copied = call(Cmd { op: "copy", text: a.take.text.clone() }).ok
+    if !a.take.copied { a.take.warning = "Couldn't copy the text. It's in History." }
+    a.record()
+}
+
+/// The app is in front again (or not), and this is what has the keyboard there.
+pub fn App.on_prepared(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Processing || e.id != a.take.run { return }
+    let f = murmur.apps.Focus { state: e.focus.state.clone(), role: e.focus.role.clone(), editable: e.focus.editable, selection_settable: e.focus.selection_settable, app: e.focus.app.clone() }
+    let fits = e.ok && murmur.apps.can_type(f)
+    a.report("focus", "{\"in_front\":${e.ok},\"accepts_text\":$fits}")
+    if !fits { return a.copy_instead() }
+    a.take.pasting = true
+    let _ = call(Cmd { op: "paste", id: a.take.run, text: a.take.text.clone(), flag: a.take.settings.restore_clipboard })
+}
+
+pub fn App.on_pasted(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Processing || e.id != a.take.run || !a.take.pasting { return }
+    if !e.error.is_empty() {
+        let copied = call(Cmd { op: "copy", text: a.take.text.clone() }).ok
+        a.take.warning = if copied { "Couldn't paste (${e.error}). It's on your clipboard." } else { "Couldn't paste (${e.error}). The text is in History." }
+        return a.record()
+    }
+    // a message with a warning (half the words are missing) is for the person to check first
+    if a.take.send && a.take.warning.is_empty() { a.after(250, .Send, a.take.run) } else { a.record() } // apps read the clipboard a moment after ⌘V
+}
+
+/// "Send it": Return, only in the app and page the text just went into.
+pub fn App.press_return(mut a: App, run: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Processing || run != a.take.run { return }
+    let at = front_app(a.take.settings)
+    if !a.take.send || at.pid != a.take.front.pid || at.host != a.take.front.host { a.take.warning = "Pasted, but not sent: you switched to something else." } else {
+        let e = call(Cmd { op: "return" }).error
+        if !e.is_empty() { a.take.warning = "Pasted, but not sent ($e)." }
+        a.report("send", "null")
+    }
+    a.record()
+}
+
+/// Into History before the pill says "done", so a History that can't be written is said there.
+pub fn App.record(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let t = std.mem.replace(mut a.take, Take {})
+    let ms = now() - t.ended
+    let words = if a.trial.report.is_empty() { "" } else { ",\"raw\":${j(t.raw)},\"text\":${j(t.text)}" }
+    a.report("result", "{\"ms\":$ms,\"warning\":${jn(t.warning)},\"provider\":${j(t.used)},\"copied\":${t.copied},\"raw_words\":${murmur.text.words(t.raw).len()},\"text_words\":${murmur.text.words(t.text).len()}$words}")
+    let item = murmur.settings.HistoryItem {
+        ts: wall_ms(), raw: t.raw.clone(), text: t.text.clone(), provider: t.used.clone(), seconds: t.seconds, ms, app: t.front.name.clone()
+        style: t.settings.style.clone(), linked: t.linked, findings: t.findings.clone()
+    }
+    let problem = a.save_item(item, t.kept)
+    let warning = if problem.is_empty() { t.warning.clone() } else { murmur.flow.join_notes(t.warning, "Couldn't save this to History ($problem).") }
+    a.show("done", t.text, murmur.flow.done_detail(t.copied, warning), false)
+    a.close_take()
+}
+
+pub fn show_main(section: str) needs { MacSys } {
+    let _ = call(Cmd { op: "show" })
+    if !section.is_empty() { tell_page("main", "navigate", j(section)) }
+}
