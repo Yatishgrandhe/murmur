@@ -1,0 +1,8 @@
+/// Murmur's files: settings, history and recordings that still have to be transcribed.
+Package {
+    name: "murmur_store"
+    version: "0.9.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "murmur", caps: [] }]
+}
