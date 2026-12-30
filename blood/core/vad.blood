@@ -179,3 +179,34 @@ pub fn wav_bytes(audio: [f32]) -> Vec<u8> {
     }
     b
 }
+
+/// What Whisper writes for near-silence, in the form `plain` gives.
+priv fn made_up(s: str) -> bool {
+    match s {
+        "thank you" | "thanks" | "thank you very much" | "thanks for watching" | "thank you for watching"
+        | "you" | "so" | "the" | "oh" | "bye" | "okay" | "please subscribe" => true
+        _ => false
+    }
+}
+
+/// Lower case, with only letters, digits, inner spaces and inner dots left.
+priv fn plain(s: str) -> str {
+    let kept = ""
+    let end: u64 = 0
+    for c in std.text.lower(s).chars() {
+        let word = std.text.is_alphanumeric(c)
+        if !word && c != '.' && !std.text.is_whitespace(c) { continue }
+        if !word && kept.is_empty() { continue }
+        std.text.push_char(mut kept, c)
+        if word { end = kept.len() }
+    }
+    kept[0..end].clone()
+}
+
+/// Whether `text` is something the recognizer makes up when nobody said anything.
+pub fn is_phantom(text: str, voiced_ms: u64) -> bool {
+    let n = plain(text)
+    if n.is_empty() { return true }
+    if n.starts_with("subtitles by") || n.starts_with("transcribed by") || n.starts_with("captions by") { return true }
+    voiced_ms < 1200 && made_up(n)
+}

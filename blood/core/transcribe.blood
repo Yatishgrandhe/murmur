@@ -1,0 +1,146 @@
+/// Turns a finished recording into text. The speech model itself is behind `Recognizer`, so this
+/// file has no C in it and its tests need no model.
+namespace murmur.transcribe
+
+pub const RATE: u64 = 16000
+
+@derive(Show)
+pub struct Failed { message: str }
+
+/// One decoding pass. `audio_ctx` is the encoder window (50 = 1 s, 1500 = the full 30 s).
+pub struct Pass {
+    prompt: str
+    audio_ctx: u32
+    max_tokens: u32
+    temperature_inc: f32
+}
+
+pub service Recognizer {
+    fn hear(audio: [f32], pass: Pass) -> str fails { Failed }
+}
+
+/// The measured settings, see docs/accuracy.md.
+@derive(Copy)
+pub struct Tuning {
+    ctx_min: u32
+    temperature_inc: f32
+    /// Cap on tokens per second of speech, so a decode that loops can't run far.
+    tokens_per_s: f32
+}
+
+pub const DICTATION: Tuning = Tuning { ctx_min: 768, temperature_inc: 0.2, tokens_per_s: 5.0 }
+/// Wake-word check: one pass, a tighter cap and a smaller window. Not for dictation.
+pub const WAKE: Tuning = Tuning { ctx_min: 512, temperature_inc: 0.0, tokens_per_s: 4.0 }
+
+priv const MIN_LEN: u64 = RATE * 6 / 5
+priv const CHUNK: u64 = RATE * 28
+
+/// Collapses a phrase of 2+ words repeated back to back into one copy.
+pub fn collapse_repeats(text: str) -> str {
+    let all = murmur.text.words(text)
+    let keys: Vec<str> = []
+    for w in all { keys.push(bare(w)) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let n = (all.len() - i) / 2
+        while n >= 2 && !same(keys, i, i + n, n) { n -= 1 }
+        if n < 2 {
+            out.push(all[i].clone())
+            i += 1
+            continue
+        }
+        for k in i..i + n { out.push(all[k].clone()) }
+        let j = i + n
+        while j + n <= all.len() && same(keys, i, j, n) { j += n }
+        i = j
+    }
+    std.text.join(out, " ")
+}
+
+priv fn same(keys: [str], a: u64, b: u64, n: u64) -> bool {
+    for k in 0..n { if keys[a + k] != keys[b + k] { return false } }
+    true
+}
+
+/// A word in lower case without the punctuation around it.
+priv fn bare(w: str) -> str {
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < w.len() {
+        let d = std.text.decode_char(w, at)
+        if std.text.is_alphanumeric(d.c) {
+            if start.is_none() { start = .Some(at) }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    std.text.lower(w[(start ?? end)..end])
+}
+
+/// Spelling hints from the Dictionary, in the style Whisper continues from.
+pub fn initial_prompt(vocab: [str]) -> str {
+    let used: Vec<str> = []
+    for w in vocab {
+        let t = murmur.text.squash(w)
+        if !t.is_empty() && used.len() < 40 { used.push(t) }
+    }
+    if used.is_empty() { return "" }
+    let list = std.text.join(used, ", ")
+    "Glossary: $list."
+}
+
+/// Encoder window for a clip, with a little headroom.
+pub fn audio_ctx(samples: u64, min: u32) -> u32 {
+    let want = std.num.min((samples * 50 + RATE - 1) / RATE + 64, 1500).to_u32()
+    std.num.max(want, std.num.max(std.num.min(min, 1500), 1))
+}
+
+/// Collapses whitespace and drops a lone filler.
+pub fn clean_transcript(s: str) -> str {
+    let t = murmur.text.squash(s)
+    let low = std.text.lower(t)
+    if low == "." || low == "um" || low == "uh" || low == "hmm" { "" } else { t }
+}
+
+/// Transcribes a finished 16 kHz recording. Returns "" when nothing was said.
+pub fn transcribe(audio: [f32], vocab: [str], tune: Tuning) -> str needs { Recognizer } fails { Failed } {
+    let trimmed = match murmur.vad.trim_silence(audio) {
+        .Some(t) => t
+        .None => { return "" }
+    }
+    let total = trimmed.voiced_ms
+    let buf = trimmed.audio
+    // quiet microphones: bring the peak up to a normal level (at most 20x)
+    let peak: f32 = 0.0
+    for v in buf { peak = std.f32.max(peak, std.f32.abs(v)) }
+    if peak > 0.0 && peak < 0.5 {
+        let gain = std.f32.min(0.7 / peak, 20.0)
+        for i in 0..buf.len() { buf[i] = buf[i] * gain }
+    }
+    let prompt = initial_prompt(vocab)
+    // Whisper reads 30 s at a time and loses what falls past where it stops, so long takes go in
+    // piece by piece.
+    let pieces = murmur.vad.split_long(buf, CHUNK)
+    let whole = pieces.len() == 1
+    let out: Vec<str> = []
+    for (from, to) in pieces {
+        let voiced = if whole { total } else { murmur.vad.voiced_ms(buf[from..to]) }
+        if voiced < 160 { continue }
+        // Whisper is unreliable on very short clips: pad to at least 1.2 s
+        let piece: Vec<f32> = buf[from..to].to_vec()
+        while piece.len() < MIN_LEN { piece.push(0.0) }
+        let secs = piece.len().to_f32() / RATE.to_f32()
+        let raw = Recognizer.hear(piece, Pass {
+            prompt: prompt.clone()
+            audio_ctx: audio_ctx(piece.len(), tune.ctx_min)
+            max_tokens: std.f32.ceil(secs * tune.tokens_per_s).to_u32() + 12
+            temperature_inc: tune.temperature_inc
+        })?
+        let text = collapse_repeats(raw)
+        if murmur.vad.is_phantom(text, voiced) || (!prompt.is_empty() && text == prompt) || text.starts_with("[") || text.starts_with("(") { continue }
+        out.push(text)
+    }
+    clean_transcript(std.text.join(out, " "))
+}

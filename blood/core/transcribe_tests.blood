@@ -1,0 +1,65 @@
+namespace murmur.transcribe
+
+priv layer Says(text: str): Recognizer {
+    fn hear(_audio: [f32], _pass: Pass) -> str fails { Failed } { text.clone() }
+}
+priv layer Broken: Recognizer {
+    fn hear(_audio: [f32], _pass: Pass) -> str fails { Failed } { fail Failed { message: "no model" } }
+}
+
+/// A 150 Hz voice with harmonics, louder and quieter at syllable rate.
+priv fn voice(ms: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..RATE * ms / 1000 {
+        let t = i.to_f32() / 16000.0
+        let sum: f32 = 0.0
+        for h in 1u64..8 { sum += std.f32.sin(t * 150.0 * h.to_f32() * 6.2831855) / h.to_f32() }
+        out.push((0.6 + 0.4 * std.f32.sin(t * 4.0 * 6.2831855)) * 0.2 * sum)
+    }
+    out
+}
+
+test "phantoms" {
+    assert murmur.vad.is_phantom("Thank you.", 400) && murmur.vad.is_phantom(" you ", 300)
+    assert murmur.vad.is_phantom("...", 5000) && murmur.vad.is_phantom("Subtitles by the Amara.org community", 9000)
+    assert !murmur.vad.is_phantom("Thank you.", 2000) && !murmur.vad.is_phantom("Thank you for the notes", 700)
+}
+
+test "context scales with length" {
+    assert audio_ctx(RATE, 768) == 768
+    assert audio_ctx(RATE * 20, 768) == 1064
+    assert audio_ctx(RATE * 60, 768) == 1500
+}
+
+test "collapses loops" {
+    std.test.assert_eq("loop", collapse_repeats("Okay sounds good. Okay sounds good. Okay sounds good."), "Okay sounds good.")
+    std.test.assert_eq("tail", collapse_repeats("Add milk to the list Coffee to the list Coffee to the list"), "Add milk to the list Coffee to the list")
+    std.test.assert_eq("word", collapse_repeats("it was very very good"), "it was very very good")
+    std.test.assert_eq("once", collapse_repeats("Ship it on Wednesday."), "Ship it on Wednesday.")
+}
+
+test "prompt from dictionary" {
+    std.test.assert_eq("none", initial_prompt([]), "")
+    std.test.assert_eq("some", initial_prompt(["Murmur", " ", "Tauri"]), "Glossary: Murmur, Tauri.")
+}
+
+test "silence never reaches the model" {
+    provide { Broken } { std.test.assert_eq("silence", transcribe(Vec.filled<f32>(RATE * 2, 0.0), [], DICTATION)?, "") }
+}
+
+test "a long take goes in pieces" {
+    provide { Says("Ship it.") } {
+        std.test.assert_eq("one", transcribe(voice(2000), [], DICTATION)?, "Ship it.")
+        std.test.assert_eq("two", transcribe(voice(40_000), [], DICTATION)?, "Ship it. Ship it.")
+    }
+}
+
+test "made-up output is dropped" {
+    provide { Says("[BLANK_AUDIO]") } { std.test.assert_eq("tag", transcribe(voice(2000), [], DICTATION)?, "") }
+    provide { Says("Send it.") } { std.test.assert_eq("real", transcribe(voice(500), [], DICTATION)?, "Send it.") }
+    provide { Says("Thank you.") } { std.test.assert_eq("phantom", transcribe(voice(500), [], DICTATION)?, "") }
+}
+
+test "a model failure is an error, not a crash" {
+    provide { Broken } { assert (try transcribe(voice(2000), [], DICTATION)).is_err() }
+}

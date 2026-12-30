@@ -1,0 +1,47 @@
+/// whisper.cpp behind `murmur.transcribe.Recognizer`.
+namespace murmur_whisper
+
+pub extern service WhisperSys {
+    fn load(path: [u8], gpu: u32) -> i32 = "murmur_whisper_load"
+    fn unload() = "murmur_whisper_unload"
+    fn hear(
+        audio: [f32],
+        prompt: [u8],
+        threads: u32,
+        audio_ctx: u32,
+        max_tokens: u32,
+        temperature_inc: f32,
+        mut out: [u8],
+        mut out_len: u64,
+    ) -> i32 = "murmur_whisper_hear"
+}
+
+priv const TEXT_CAP: u64 = 65536
+priv const THREADS: u32 = 8
+
+priv fn why(rc: i32) -> murmur.transcribe.Failed {
+    murmur.transcribe.Failed { message: match rc {
+        -1 => "The recording couldn't be used."
+        -2 => "The speech model is missing or damaged. Reinstall Murmur."
+        -3 => "There wasn't enough memory to transcribe."
+        _ => "Transcription failed ($rc)."
+    } }
+}
+
+pub fn load(path: str, gpu: bool) needs { WhisperSys } fails { murmur.transcribe.Failed } {
+    let rc = WhisperSys.load(path, if gpu { 1 } else { 0 })
+    if rc != 0 { fail why(rc) }
+}
+
+pub fn unload() needs { WhisperSys } { WhisperSys.unload() }
+
+pub layer Whisper: murmur.transcribe.Recognizer needs { WhisperSys } {
+    fn hear(audio: [f32], pass: murmur.transcribe.Pass) -> str fails { murmur.transcribe.Failed } {
+        let out = Vec.filled<u8>(TEXT_CAP, 0)
+        let n: u64 = 0
+        let rc = WhisperSys.hear(audio, pass.prompt, THREADS, pass.audio_ctx, pass.max_tokens, pass.temperature_inc, mut out, mut n)
+        if rc != 0 { fail why(rc) }
+        if n > TEXT_CAP { fail why(-5) }
+        std.text.from_utf8_lossy(out[0..n])
+    }
+}
