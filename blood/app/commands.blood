@@ -274,6 +274,7 @@ pub fn App.verified(mut a: App, provider: str) needs { MacSys, std.sys.Fs, std.s
     if provider != "claude" { return a.note_verified(provider, .None) }
     // asking who is signed in starts a program, so not after every dictation
     if a.setup.verified.get_view(provider) is .Some(v) { if v.at_ms + 24 * 3600 * 1000 > wall_ms() { return } }
+    a.note_verified(provider, .None) // counts at once; the account follows
     a.probe(.Account, "claude", ["auth", "status"], 6000, 0)
 }
 
@@ -294,7 +295,7 @@ pub fn App.setup_provider(mut a: App, id: u64, provider: str, action: str) needs
         else { "npm install -g @openai/codex" }
     } else if action == "login" && !bin.is_empty() { "${murmur.flow.sh_quote(bin)} ${if provider == "claude" { "auth login" } else { "login" }}" }
     else { return refuse(id, "Install it first.") }
-    let why = call(Cmd { op: "terminal", text: run.clone() }).error
+    let why = call(Cmd { op: "terminal", text: run.clone(), path: "${a.places.tmp}/connect.command" }).error
     if why.is_empty() { answer(id, j(run)) } else { refuse(id, why) }
 }
 

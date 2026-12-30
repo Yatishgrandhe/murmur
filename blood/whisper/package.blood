@@ -1,9 +1,8 @@
-/// The speech model (whisper.cpp, linked statically) and the command-line transcriber.
+/// The speech model (whisper.cpp, linked statically).
 /// Run build-whisper.sh once first: it fills vendor/.
 Package {
     name: "murmur_whisper"
     version: "0.9.0"
-    entry: "murmur_whisper.main"
     caps: [.Env, .Fs, .Stdio]
     deps: [Dep { name: "murmur", caps: [] }]
     ffi: Ffi {

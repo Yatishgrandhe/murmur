@@ -85,7 +85,7 @@ pub fn App.begin(mut a: App, hands_free: bool, move wake: Option<WakeTake>, move
     let mic_ms = now() - t0
     let s = a.settings.clone()
     // the app the text will go into decides the style (before the rewriter starts with it)
-    let front = front_app(s)
+    let front = if a.trial.app.is_empty() { front_app(s) } else { murmur.apps.Front { id: a.trial.app.clone(), name: "Test" } }
     s.style = murmur.apps.style_for(s, front)
     let p = call(Cmd { op: "permissions" })
     // "Hey Murmur, tell John I'm late" is a dictation, not an instruction for text left selected

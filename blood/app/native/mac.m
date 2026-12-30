@@ -116,6 +116,17 @@ static WKWebView *view_of(NSString *w) { return [w isEqualToString:@"overlay"] ?
 - (void)webView:(WKWebView *)v stopURLSchemeTask:(id<WKURLSchemeTask>)task {}
 @end
 
+static void kill_children(void);
+
+/* Blood's JSON reader stops at a depth; an answer must come back all the same. */
+static bool shallow(id v, int left) {
+    if ([v isKindOfClass:NSDictionary.class]) v = [v allValues];
+    if (![v isKindOfClass:NSArray.class]) return true;
+    if (!left) return false;
+    for (id x in v) if (!shallow(x, left - 1)) return false;
+    return true;
+}
+
 @interface Delegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandlerWithReply>
 @end
 @implementation Delegate
@@ -125,7 +136,13 @@ static WKWebView *view_of(NSString *w) { return [w isEqualToString:@"overlay"] ?
     post(@{@"ev": @"launched", @"ok": @(login)});
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v { post(@{@"ev": @"reopen"}); return NO; }
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a { post(@{@"ev": @"menu", @"text": @"quit"}); return NSTerminateCancel; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    /* logging out or shutting down: saying "later" would stop that, so leave now. Settings, History and
+     * the recording of a finished take are on disk already. */
+    if ([NSAppleEventManager.sharedAppleEventManager.currentAppleEvent attributeDescriptorForKeyword:kAEQuitReason]) { kill_children(); _exit(0); }
+    post(@{@"ev": @"menu", @"text": @"quit"});
+    return NSTerminateCancel;
+}
 - (BOOL)windowShouldClose:(NSWindow *)w { [w orderOut:nil]; return NO; }
 - (void)menu:(NSMenuItem *)i { post(@{@"ev": @"menu", @"text": text(i.representedObject)}); }
 
@@ -148,10 +165,13 @@ static WKWebView *view_of(NSString *w) { return [w isEqualToString:@"overlay"] ?
         }
         return reply(nil, nil);
     }
-    if (![NSJSONSerialization isValidJSONObject:b]) return reply(nil, @"unreadable");
+    if (!shallow(b, 24) || ![NSJSONSerialization isValidJSONObject:b]) return reply(nil, @"unreadable");
     uint64_t job = ++next_reply;
+    /* text with half a character in it can't be written as JSON: say so rather than never answer */
+    NSData *d = [NSJSONSerialization dataWithJSONObject:@{@"ev": @"invoke", @"id": @(job), @"win": m.webView == pill_view ? @"overlay" : @"main", @"text": text(b[@"cmd"]), @"args": b[@"args"] ?: @{}} options:0 error:nil];
+    if (!d) return reply(nil, @"unreadable");
     replies[@(job)] = [reply copy];
-    post(@{@"ev": @"invoke", @"id": @(job), @"win": m.webView == pill_view ? @"overlay" : @"main", @"text": text(b[@"cmd"]), @"args": b[@"args"] ?: @{}});
+    post_data(d);
 }
 @end
 
@@ -791,6 +811,10 @@ static void kill_child(uint64_t job) {
     }
 }
 
+static void kill_children(void) {
+    @synchronized(children) { for (Child *c in children.allValues) if (!c->reaped) killpg(c->pid, SIGKILL); }
+}
+
 /* argv[0] is a full path. Each line it prints is an event; `exit` comes last, with the end of what it
  * wrote to its error output. Its input stays open until `child_write`. */
 static NSString *spawn(uint64_t job, Obj *cmd) {
@@ -1066,20 +1090,27 @@ static NSString *secret(NSString *name) {
 }
 static NSString *set_secret(NSString *name, NSString *value) {
     NSMutableDictionary *q = key_query(name);
-    SecItemDelete((__bridge CFDictionaryRef)q);
-    if (!value.length) return @"";
-    q[(id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
-    q[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
-    OSStatus s = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+    if (!value.length) { SecItemDelete((__bridge CFDictionaryRef)q); return @""; }
+    NSDictionary *v = @{(id)kSecValueData: [value dataUsingEncoding:NSUTF8StringEncoding], (id)kSecAttrAccessible: (id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
+    /* replaced in place: if that fails, the old key is still there */
+    OSStatus s = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)v);
+    if (s == errSecItemNotFound) { [q addEntriesFromDictionary:v]; s = SecItemAdd((__bridge CFDictionaryRef)q, NULL); }
     return s == errSecSuccess ? @"" : [NSString stringWithFormat:@"The keychain refused the key (%d).", (int)s];
 }
 
-static NSString *open_terminal(NSString *command) {
-    NSString *q = [[command stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-    NSAppleScript *s = [[NSAppleScript alloc] initWithSource:[NSString stringWithFormat:@"tell application \"Terminal\"\nactivate\ndo script \"%@\"\nend tell", q]];
-    NSDictionary *err = nil;
-    [s executeAndReturnError:&err];
-    return err ? text(err[NSAppleScriptErrorMessage]).length ? err[NSAppleScriptErrorMessage] : @"Terminal couldn't be opened." : @"";
+/* Runs `command` in a visible Terminal window, from a file at `path` that only this user can touch.
+ * Telling Terminal by Apple events instead would need one more permission. */
+static NSString *open_terminal(NSString *command, NSString *path) {
+    NSData *d = [[NSString stringWithFormat:@"#!/bin/zsh -l\nclear\n%@\necho\necho 'You can close this window and go back to Murmur.'\n", command] dataUsingEncoding:NSUTF8StringEncoding];
+    unlink(path.fileSystemRepresentation);
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0700);
+    bool ok = fd >= 0 && write(fd, d.bytes, d.length) == (ssize_t)d.length;
+    if (fd >= 0) close(fd);
+    NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.apple.Terminal"];
+    if (!ok || !app) return @"Terminal couldn't be opened.";
+    [NSWorkspace.sharedWorkspace openURLs:@[[NSURL fileURLWithPath:path]] withApplicationAtURL:app configuration:[NSWorkspaceOpenConfiguration configuration]
+                        completionHandler:^(NSRunningApplication *a, NSError *e) { if (e) post(@{@"ev": @"trouble", @"text": @"Terminal couldn't be opened"}); }];
+    return @"";
 }
 
 static void emit(NSString *win, NSString *ev, NSString *json) {
@@ -1180,7 +1211,7 @@ static Obj *run(Obj *c) {
         NSError *e = nil;
         return @{@"error": [NSFileManager.defaultManager trashItemAtURL:[NSURL fileURLWithPath:path] resultingItemURL:nil error:&e] ? @"" : e.localizedDescription ?: @"failed"};
     }
-    if ([op isEqualToString:@"terminal"]) return @{@"error": open_terminal(t)};
+    if ([op isEqualToString:@"terminal"]) return @{@"error": open_terminal(t, path)};
     if ([op isEqualToString:@"open"]) { if ([t hasPrefix:@"https://"]) [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:t]]; return nil; }
     if (testing && [op isEqualToString:@"eval"]) { [view_of(text(c[@"win"])) evaluateJavaScript:t completionHandler:nil]; return nil; }
     if (testing && [op isEqualToString:@"snapshot"]) {

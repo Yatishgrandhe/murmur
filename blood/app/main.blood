@@ -68,6 +68,7 @@ priv fn open_app(home: str, resources: str, trial: str) -> App needs { MacSys, s
         a.trial.on = true
         a.trial.report = env("MURMUR_REPORT")
         a.trial.paste = !env("MURMUR_SELFTEST_PASTE").is_empty()
+        a.trial.app = env("MURMUR_SELFTEST_APP")
         a.trial.fault = env("MURMUR_SELFTEST_FAULT")
         let settings_in = env("MURMUR_SETTINGS")
         if !settings_in.is_empty() { a.settings = murmur.settings.parse(settings_in) ?? murmur.settings.defaults() }

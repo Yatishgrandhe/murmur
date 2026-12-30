@@ -2,7 +2,7 @@
 /// through the real windows, and ends the app. Findings go to MURMUR_REPORT as JSON lines.
 /// MURMUR_SELFTEST_STEPS (";" between): press, release, escape, stop, sleep:ms, wait:phase, idle,
 /// said (the clip has played), wake (listen for the phrase), click:selector, probe:selector,
-/// main:selector (a click in the settings window), show:section, still (no fades), shot:window=/path.png.
+/// main:selector (a click in the settings window), show:section, still (no fades), js:/path (a script in that window), shot:window=/path.png.
 namespace murmur_app
 
 pub fn App.load_test(mut a: App, wav: str, steps: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -70,6 +70,11 @@ pub fn App.script(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
         "probe" => click("overlay", rest, false)
         "main" => click("main", rest, true)
         "show" => show_main(rest)
+        "js" => {
+            // a script file run in the settings window
+            let js = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(rest, 1024 * 1024) ?? std.bytes.Bytes.new())
+            let _ = call(Cmd { op: "eval", win: "main", text: js })
+        }
         // with the display asleep, fades never run: pictures need the finished look
         "still" => { for win in ["main", "overlay"] {
             let _ = call(Cmd { op: "eval", win: win.clone(), text: "document.head.appendChild(Object.assign(document.createElement('style'),{textContent:'*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition:none!important}'}));0" })

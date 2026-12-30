@@ -158,6 +158,8 @@ pub struct Script {
     on: bool = false
     report: str = ""
     paste: bool = false
+    /// pretends this app (bundle id) is in front
+    app: str = ""
     steps: Vec<str> = []
     at: u64 = 0
     since: u64 = 0

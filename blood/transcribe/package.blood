@@ -1,0 +1,11 @@
+/// murmur-transcribe: the app's speech recognition on wav files, from the command line.
+Package {
+    name: "murmur_transcribe"
+    version: "0.10.0"
+    entry: "murmur_transcribe.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "murmur", caps: [] }
+        Dep { name: "murmur_whisper", caps: [.Env, .Fs, .Stdio], allow_ffi: true }
+    ]
+}
