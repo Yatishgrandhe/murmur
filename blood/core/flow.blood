@@ -1,0 +1,138 @@
+/// The small decisions of a dictation, kept away from windows and files so they can be tested.
+/// Port of the pure parts of src-tauri/src/{lib,setup,cli,stt}.rs.
+namespace murmur.flow
+
+/// Letting go of the shortcut ends a take, but only one that was really held and has speech in it.
+/// A tap, or letting go before saying anything, means hands-free.
+pub fn release_goes_hands_free(held_ms: u64, spoke: bool) -> bool { held_ms < 700 || (!spoke && held_ms < 1200) }
+
+/// How long a final state stays on the pill, `.None` for a state that is still going on.
+pub fn linger_ms(phase: str, detail: str) -> Option<u64> {
+    match phase {
+        "done" => .Some(if detail == "copied" { 5800 } else if detail.is_empty() { 1900 } else { 4600 })
+        "error" => .Some(4600)
+        "idle" => if detail.is_empty() { .None } else { .Some(1500) }
+        _ => .None
+    }
+}
+
+/// While one of these shows there is something to stop, so the pill takes clicks.
+pub fn is_active(phase: str) -> bool { phase == "listening" || phase == "transcribing" || phase == "rewriting" || phase == "researching" }
+
+/// Two things to tell the person, as one line.
+pub fn join_notes(a: str, b: str) -> str { if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a $b" } }
+
+/// What the pill says next to a finished dictation: the warning, that the text is on the clipboard, or both.
+pub fn done_detail(copied: bool, warning: str) -> str {
+    if !copied { warning.clone() } else if warning.is_empty() { "copied" } else { "$warning It's on your clipboard." }
+}
+
+/// Errors that mean the sign-in itself is broken, not a network blip.
+pub fn is_auth_error(e: str) -> bool {
+    murmur.text.contains_any(std.text.lower(e), ["not logged in", "not signed in", "log in", "login", "authenticat", "unauthorized", "401", "invalid api key", "invalid x-api-key", "credential"])
+}
+
+/// The language Apple's recognizer listens for, "" for the Mac's own.
+pub fn locale_tag(lang: str) -> str {
+    match lang {
+        "en" => "en-US", "es" => "es-ES", "fr" => "fr-FR", "de" => "de-DE", "it" => "it-IT", "pt" => "pt-BR", "hi" => "hi-IN"
+        "te" => "te-IN", "ta" => "ta-IN", "zh" => "zh-CN", "ja" => "ja-JP", "ko" => "ko-KR", "ar" => "ar-SA", "ru" => "ru-RU", "nl" => "nl-NL"
+        _ => ""
+    }
+}
+
+pub fn is_english(lang: str) -> bool { lang == "en" || lang == "auto" || lang.is_empty() }
+
+/// Drops a lone filler from a recognizer other than Whisper.
+pub fn tidy_words(s: str) -> str {
+    let t = murmur.text.squash(s)
+    match std.text.lower(t) { "." | "um" | "uh" | "hmm" => "", _ => t }
+}
+
+/// This app's own installers only: the other Murmur's downloads are not ours to offer to delete.
+pub fn is_installer(name: str) -> bool {
+    let n = std.text.lower(name)
+    (n.starts_with("murmur-blood") || n.starts_with("murmur blood") || n.starts_with("murmur.blood")) && n.ends_with(".dmg")
+}
+
+/// A path as a shell string: "/Users/O'Brien/…" must not end the quote early.
+pub fn sh_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+@derive(std.Json, Show, Eq)
+pub struct Account {
+    pub installed: bool = false
+    pub logged_in: bool = false
+    pub account: Option<str> = .None
+    pub detail: str = "Not installed"
+}
+
+priv fn first_line(s: str) -> str {
+    for l in murmur.text.lines(s) { return murmur.text.trim(l) }
+    ""
+}
+
+@derive(std.Json) struct ClaudeAuth {
+    loggedIn: bool = false
+    authMethod: Option<str> = .None
+    email: Option<str> = .None
+}
+
+/// `claude auth status`
+pub fn claude_account(out: str, errors: str) -> Account {
+    try {
+        let v = std.json.decode<ClaudeAuth>(out)?
+        let plan = (v.authMethod ?? "") == "claude.ai"
+        let detail = if !v.loggedIn { "Not signed in" } else if plan { "Signed in with your Claude plan" } else { "Signed in (API billing)" }
+        Account { installed: true, logged_in: v.loggedIn, account: v.email, detail }
+    } catch { std.json.Bad { .. } => Account { installed: true, detail: first_line("$out$errors") } }
+}
+
+/// `codex login status`
+pub fn codex_account(ok: bool, out: str) -> Account {
+    let low = std.text.lower(out)
+    if !ok || low.contains("not logged in") { return Account { installed: true, detail: "Not signed in" } }
+    let first = first_line(out)
+    let detail = if low.contains("chatgpt") { "Signed in with ChatGPT" } else if first.is_empty() { "Signed in" } else { first }
+    Account { installed: true, logged_in: true, detail }
+}
+
+/// "0.10.0" as numbers; anything else counts as 0.
+priv fn parts(v: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in std.text.split(v, ".") { out.push(std.text.parse_u64(p) ?? 0) }
+    while out.len() < 3 { out.push(0) }
+    out
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let a = parts(candidate)
+    let b = parts(current)
+    for i in 0..3 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+@derive(std.Json) struct Release { tag_name: str = "", draft: bool = false, prerelease: bool = false }
+
+/// The newest version of this app in GitHub's list of releases ("blood-v0.9.1"), "" when there is none
+/// newer than `current`. The same page holds the other Murmur's releases.
+pub fn newer_release(list: str, current: str) -> str {
+    let best = ""
+    let all = try { std.json.decode<Vec<Release>>(list)? } catch { std.json.Bad { .. } => { return best } }
+    for r in all {
+        let v = std.text.strip_prefix(r.tag_name, "blood-v") ?? ""
+        if !v.is_empty() && !r.draft && !r.prerelease && is_newer(v, if best.is_empty() { current } else { best }) { best = v.clone() }
+    }
+    best
+}
+
+/// What a child that ended without an answer means for the person.
+pub fn cli_failure(out: str, errors: str) -> str {
+    let all = std.text.lower("$out\n$errors")
+    if all.contains("not logged in") || all.contains("/login") || (all.contains("login") && all.contains("required")) { return murmur.reply.SIGN_IN }
+    if murmur.text.contains_any(all, ["usage limit", "rate limit", "limit reached"]) { return murmur.reply.PLAN_LIMIT }
+    let first = "no output"
+    for l in murmur.text.lines("$errors\n$out") {
+        if !murmur.text.trim(l).is_empty() { first = murmur.text.trim(l); break }
+    }
+    "AI rewrite failed (${murmur.text.first_chars(first, 140)})"
+}

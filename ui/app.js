@@ -282,15 +282,28 @@ $('#voiceEdit').onchange = e => save({ voice_edit: e.target.checked });
 function renderUpdate() {
   const u = st.update || {}, card = $('#updateCard');
   $('#autoUpdate').checked = st.settings.auto_update !== false;
-  const show = ['downloading', 'ready'].includes(u.state);
+  if (st.edition === 'blood') {
+    const t = $('#autoUpdate').closest('.tog');
+    $('#updIntro').textContent = 'Murmur tells you when there is a new version. Your permissions and settings stay.';
+    t.querySelector('b').textContent = 'Check for updates automatically';
+    t.querySelector('span').textContent = 'Looks for a new version a few times a day and tells you here. You download it yourself.';
+  }
+  const show = ['downloading', 'ready', 'available'].includes(u.state);
   card.classList.toggle('hidden', !show);
   if (!show) return;
+  // the Blood edition doesn't replace itself: it opens the page to download from
+  $('#updBtn').textContent = u.state === 'available' ? 'Download' : 'Restart to update';
+  $('#updBtn').classList.toggle('hidden', u.state === 'downloading');
+  if (u.state === 'available') {
+    $('#updTitle').textContent = `Murmur ${u.version} is out`;
+    $('#updText').textContent = 'Download it and drag it to Applications. Your settings and history stay.';
+    return;
+  }
   $('#updTitle').textContent = u.state === 'ready' ? `Murmur ${u.version} is ready` : `Downloading Murmur ${u.version}…`;
   const auto = st.settings.auto_update !== false;
   $('#updText').textContent = u.state === 'ready'
     ? (auto ? 'Close this window and it installs by itself once you haven’t dictated for 2 minutes, or restart now.' : 'Automatic updates are off, so it installs when you press Restart.') + ' Your permissions and settings stay.'
     : `${u.progress ?? 0}%` + (auto ? ' · it installs by itself when you’re not using Murmur.' : '');
-  $('#updBtn').classList.toggle('hidden', u.state !== 'ready');
 }
 
 // The Updates card (Shortcut page) and the version chip in the sidebar: always visible, one
@@ -302,38 +315,41 @@ function renderUpdateControls() {
   $('#updBar').classList.toggle('hidden', u.state !== 'downloading');
   $('#updFill').style.width = pct + '%';
   btn.disabled = u.state === 'checking' || u.state === 'downloading';
-  btn.textContent = u.state === 'ready' ? 'Restart to Update' : u.state === 'checking' ? 'Checking…' : u.state === 'downloading' ? `Downloading ${pct}%` : 'Check for Updates';
+  btn.textContent = u.state === 'ready' ? 'Restart to Update' : u.state === 'available' ? `Download ${u.version}` : u.state === 'checking' ? 'Checking…' : u.state === 'downloading' ? `Downloading ${pct}%` : 'Check for Updates';
   $('#updVersion').textContent = `Murmur ${v}`;
   status.textContent = u.state === 'ready' ? `Version ${u.version} is downloaded. ` + (st.settings.auto_update !== false ? 'Restart to switch, or close this window: it installs by itself once you haven’t dictated for 2 minutes.' : 'Restart to switch.')
+    : u.state === 'available' ? `Version ${u.version} is out.`
     : u.state === 'downloading' ? `Downloading version ${u.version}…`
     : u.state === 'checking' ? 'Looking for a new version…'
     : u.state === 'error' ? `Couldn't check for updates: ${u.error || 'unknown error'}`
     : 'This is the latest version.';
   status.classList.toggle('err', u.state === 'error');
-  chip.textContent = u.state === 'ready' ? `Update to ${u.version}` : u.state === 'downloading' ? `Updating… ${pct}%` : 'v' + v;
-  chip.classList.toggle('ready', u.state === 'ready');
-  $('#navUpdBadge').classList.toggle('hidden', u.state !== 'ready');
-  chip.title = u.state === 'ready' ? 'Restart Murmur into the new version' : 'Check for updates';
+  chip.textContent = u.state === 'ready' || u.state === 'available' ? `Update to ${u.version}` : u.state === 'downloading' ? `Updating… ${pct}%` : 'v' + v;
+  const waiting = u.state === 'ready' || u.state === 'available';
+  chip.classList.toggle('ready', waiting);
+  $('#navUpdBadge').classList.toggle('hidden', !waiting);
+  chip.title = u.state === 'ready' ? 'Restart Murmur into the new version' : u.state === 'available' ? 'Download the new version' : 'Check for updates';
+}
+async function installUpdate() {
+  const page = (st.update || {}).state === 'available';
+  try { await invoke('install_update'); toast(page ? 'Opening the download page…' : 'Installing… Murmur will reopen'); } catch (e) { toast(String(e)); }
 }
 async function updateAction() {
   const u = st.update || {};
-  if (u.state === 'ready') {
-    try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); }
-    return;
-  }
+  if (u.state === 'ready' || u.state === 'available') return installUpdate();
   if (u.state === 'downloading' || u.state === 'checking') return;
   st.update = { ...u, state: 'checking' }; renderUpdateControls();
   try { st.update = (await invoke('check_update')) || { state: 'current' }; } catch (e) { st.update = { state: 'error', error: String(e) }; }
   renderUpdate(); renderUpdateControls();
   const n = st.update;
-  toast(n.state === 'current' ? `You're on the latest version (${st.version})` : n.state === 'ready' ? `Murmur ${n.version} is ready: press Restart to Update` : n.state === 'error' ? (n.error || 'Update check failed') : 'Downloading the update…');
+  toast(n.state === 'current' ? `You're on the latest version (${st.version})` : n.state === 'ready' ? `Murmur ${n.version} is ready: press Restart to Update` : n.state === 'available' ? `Murmur ${n.version} is out` : n.state === 'error' ? (n.error || 'Update check failed') : 'Downloading the update…');
 }
-$('#updBtn').onclick = async () => { try { await invoke('install_update'); toast('Installing… Murmur will reopen'); } catch (e) { toast(String(e)); } };
+$('#updBtn').onclick = installUpdate;
 $('#autoUpdate').onchange = async e => { if (await save({ auto_update: e.target.checked })) { renderUpdate(); renderUpdateControls(); } };
 $('#updAction').onclick = updateAction;
 // the sidebar chip: installs a ready update, otherwise opens the Updates card and checks
 $('#ver').onclick = () => {
-  if ((st.update || {}).state !== 'ready') go('updates');
+  if (!['ready', 'available'].includes((st.update || {}).state)) go('updates');
   updateAction();
 };
 listen('update', u => { st.update = u; renderUpdate(); renderUpdateControls(); });

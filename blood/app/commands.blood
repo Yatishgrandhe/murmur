@@ -1,0 +1,413 @@
+/// What the two pages may ask for, and the short commands behind those answers. Port of the command
+/// half of src-tauri/src/lib.rs, setup.rs, cli.rs, perms.rs and updater.rs.
+namespace murmur_app
+
+pub const VERSION: str = "0.10.0"
+priv const RELEASES: str = "https://api.github.com/repos/Yatishgrandhe/murmur/releases?per_page=40"
+priv const RELEASE_PAGE: str = "https://github.com/Yatishgrandhe/murmur/releases/tag/blood-v"
+priv const TWO_WEEKS: u64 = 14 * 24 * 3600 * 1000
+
+/// Answers a page's request with JSON.
+pub fn answer(id: u64, json: str) needs { MacSys } { let _ = call(Cmd { op: "reply", id, flag: true, text: json.clone() }) }
+pub fn refuse(id: u64, why: str) needs { MacSys } { let _ = call(Cmd { op: "reply", id, text: why.clone() }) }
+
+priv fn arg(e: Event, key: str) -> str { if (e.args.get(key) ?? std.json.Value.Null) is .Str { value } { value } else { "" } }
+priv fn arg_flag(e: Event, key: str) -> bool { (e.args.get(key) ?? std.json.Value.Null) is .Bool { value: true } }
+priv fn arg_list(e: Event, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (e.args.get(key) ?? std.json.Value.Null) is .List { items } {
+        for i in 0..items.len() { if std.buf.get(items, i) is .Str { value } { out.push(value.clone()) } }
+    }
+    out
+}
+
+pub fn App.on_invoke(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let id = e.id
+    // the pill has four buttons' worth of rights, nothing more
+    let pill = e.text == "stop_dictation" || e.text == "set_research" || e.text == "skip_research" || e.text == "ui_report"
+    if e.win != "main" && !pill { return refuse(id, "not allowed") }
+    match e.text {
+        "stop_dictation" => { answer(id, ""); a.stop() }
+        "set_research" => { a.take.research = .Some(arg_flag(e, "on")); answer(id, "") }
+        "skip_research" => { answer(id, ""); a.skip_research() }
+        "ui_report" => { a.report("ui:${arg(e, "page")}", std.json.encode(e.args.get("data") ?? std.json.Value.Null)); answer(id, "") }
+        "get_state" => answer(id, a.state_json())
+        "save_settings" => a.save_settings(e)
+        "permissions" => answer(id, a.permissions_json())
+        "request_permission" => { let _ = call(Cmd { op: "request", id, text: arg(e, "which") }) }
+        "request_speech" => { a.speech_asks.push(id); let _ = call(Cmd { op: "request", id, text: "speech" }) }
+        "speech_status" => answer(id, a.speech_status(false))
+        "reset_accessibility" => a.probe_at(.Reset, "/usr/bin/tccutil", ["reset", "Accessibility", "app.murmur.blood"], 10000, id)
+        "open_privacy" => {
+            let which = arg(e, "which")
+            let _ = call(Cmd { op: if which == "accessibility" { "request" } else { "pane" }, id: 0, text: which })
+            answer(id, "")
+        }
+        "provider_status" => a.provider_status(id)
+        "setup_provider" => a.setup_provider(id, arg(e, "provider"), arg(e, "action"))
+        "set_api_key" => a.set_api_key(id, arg(e, "name"), arg(e, "value"))
+        "verify_provider" => a.verify(id, arg(e, "provider"))
+        "test_rewrite" => a.test_rewrite(id, e)
+        "clear_history" => { a.clear_history(); answer(id, "") }
+        "delete_history_item" => {
+            let ts = (e.args.get("ts") ?? std.json.Value.Null).as_u64() ?? 0
+            a.history.retain({ (i: murmur.settings.HistoryItem) -> bool => i.ts != ts })
+            let problem = a.write_history()
+            if !problem.is_empty() { a.trouble("history: $problem") }
+            answer(id, "")
+        }
+        "copy_text" => { if call(Cmd { op: "copy", text: arg(e, "text") }).ok { answer(id, "") } else { refuse(id, "The clipboard is busy.") } }
+        "find_installers" => answer(id, a.installers_json())
+        "handle_installers" => a.handle_installers(id, arg_list(e, "names"), arg_flag(e, "delete"))
+        "set_launch_at_login" => {
+            let why = call(Cmd { op: "set_login_item", flag: arg_flag(e, "enabled") }).error
+            if why.is_empty() { answer(id, "") } else { refuse(id, why) }
+        }
+        "pause_shortcut" => {
+            a.shortcut_paused = arg_flag(e, "paused")
+            if a.shortcut_paused { let _ = call(Cmd { op: "shortcut" }); a.shortcut_on = false; return answer(id, "") }
+            let why = a.set_shortcut(a.settings.shortcut.clone())
+            if why.is_empty() { answer(id, "") } else { refuse(id, why) }
+        }
+        "update_status" => answer(id, std.json.encode(a.update))
+        "check_update" => { a.update_asks.push(id); a.check_update() }
+        "install_update" => { a.open_update(); answer(id, "") }
+        "quit" => { answer(id, ""); a.quit = true }
+        _ => refuse(id, "unknown command")
+    }
+}
+
+pub fn App.state_json(a: App) -> str needs { MacSys, std.sys.Fs } {
+    let contexts: Vec<str> = []
+    for c in ["chat|Chat", "email|Email", "code|Code & terminal", "ai|AI assistants", "docs|Notes & docs"] {
+        let p = std.text.split(c, "|")
+        contexts.push("{\"id\":${j(p[0])},\"label\":${j(p[1])},\"default\":${j(murmur.apps.default_style(p[0]))}}")
+    }
+    let login = call(Cmd { op: "login_item" }).ok
+    "{\"settings\":${std.json.encode(a.settings)},\"speech\":${a.speech_status(false)},\"systemSpeech\":${a.speech_status(true)},\"history\":${std.json.encode(a.history)},\"platform\":\"macos\",\"edition\":\"blood\",\"vibrancy\":true,\"defaultShortcut\":${j(murmur.settings.default_shortcut())},\"launchAtLogin\":$login,\"version\":${j(VERSION)},\"update\":${std.json.encode(a.update)},\"contexts\":[${std.text.join(contexts, ",")}]}"
+}
+
+pub fn App.save_settings(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let given = try { std.json.decode<murmur.settings.Settings>(std.json.encode(e.args.get("new") ?? std.json.Value.Null))? } catch { std.json.Bad { .. } => { return refuse(e.id, "Couldn't read those settings.") } }
+    let new = murmur.settings.normalized(given)
+    let old = a.settings.clone()
+    if new.shortcut != old.shortcut {
+        let why = a.set_shortcut(new.shortcut.clone())
+        if !why.is_empty() { let _ = a.set_shortcut(old.shortcut); return refuse(e.id, why) }
+    }
+    try { murmur_store.save_settings(a.places.data, new)? } catch {
+        std.sys.IoError { kind, .. } => {
+            // the page goes back to what was there, and so does the shortcut
+            if new.shortcut != old.shortcut { let _ = a.set_shortcut(old.shortcut) }
+            return refuse(e.id, "Couldn't save your settings: $kind")
+        }
+    }
+    a.settings = new
+    a.settings_changed()
+    answer(e.id, std.json.encode(a.settings))
+}
+
+/// Brings the menu and the wake word in line with the settings.
+pub fn App.settings_changed(mut a: App) needs { MacSys } {
+    let _ = call(Cmd { op: "menu", name: "prompt", flag: a.settings.style == "prompt" })
+    a.only_after(50, .Wake, 0)
+}
+
+// ── shortcut ──
+
+@derive(std.Json) struct OtherSettings { shortcut: str = "Alt+Space" }
+
+/// Registers the shortcut; "" when it worked. macOS would hand one key press to both Murmurs, so while
+/// the other one runs with the same shortcut this one stays off.
+pub fn App.set_shortcut(mut a: App, accel: str) -> str needs { MacSys, std.sys.Fs } {
+    if a.trial.on { return "" }
+    let why = ""
+    if call(Cmd { op: "running", text: "app.murmur.dictation" }).ok {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded("${a.places.old}/settings.json", 64 * 1024 * 1024) ?? std.bytes.Bytes.new())
+        let theirs = try { std.json.decode<OtherSettings>(text)?.shortcut } catch { std.json.Bad { .. } => "Alt+Space" }
+        if std.text.lower(theirs) == std.text.lower(accel) { why = "The other Murmur is running and uses this shortcut. Quit it, or pick another shortcut here." }
+    }
+    if why.is_empty() { why = call(Cmd { op: "shortcut", text: accel.clone() }).error } else { let _ = call(Cmd { op: "shortcut" }) }
+    a.shortcut_on = why.is_empty()
+    a.shortcut_error = why.clone()
+    if !a.shortcut_on { a.only_after(5000, .Shortcut, 0) }
+    why
+}
+
+/// Tries again quietly while the shortcut is off (the other Murmur may have quit).
+pub fn App.tend_shortcut(mut a: App) needs { MacSys, std.sys.Fs } {
+    if !a.shortcut_on && !a.shortcut_paused { let _ = a.set_shortcut(a.settings.shortcut.clone()) }
+}
+
+// ── permissions ──
+
+pub fn App.permissions_json(a: App) -> str needs { MacSys, std.sys.Fs } {
+    let p = call(Cmd { op: "permissions" })
+    let speech = if a.engine_for(a.settings) != "system" { "granted" } else if p.speech == "restricted" { "denied" } else { p.speech.clone() }
+    let reach = if p.accessibility { "granted" } else { "not_asked" }
+    "{\"mic\":${j(p.mic)},\"speech\":${j(speech)},\"accessibility\":${j(reach)},\"all_granted\":${p.mic == "granted" && speech == "granted" && p.accessibility},\"not_installed\":${p.not_installed}}"
+}
+
+pub fn App.on_permission(mut a: App, id: u64) needs { MacSys, std.sys.Fs } {
+    if id == 0 { return }
+    a.only_after(50, .Wake, 0)
+    let speech = false
+    for i in a.speech_asks { if i == id { speech = true } }
+    a.speech_asks.retain({ (i: u64) -> bool => i != id })
+    answer(id, if speech { a.speech_status(false) } else { a.permissions_json() })
+}
+
+/// After an update: macOS ties permissions to the app's signature. An entry of an older build can look
+/// "on" and do nothing, so entries that don't work (only those) are cleared and can be asked for again.
+pub fn App.heal(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let p = call(Cmd { op: "permissions" })
+    if !p.accessibility { a.probe_at(.Heal, "/usr/bin/tccutil", ["reset", "Accessibility", "app.murmur.blood"], 10000, 0) }
+    if p.mic == "denied" { a.probe_at(.Heal, "/usr/bin/tccutil", ["reset", "Microphone", "app.murmur.blood"], 10000, 0) }
+}
+
+// ── AI connections ──
+
+/// Starts a short command whose output matters; `probe_ended` gets it.
+pub fn App.probe(mut a: App, kind: ProbeKind, program: str, args: Vec<str>, ms: u64, owner: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.probe_at(kind, find_program(a, program), args, ms, owner)
+}
+
+pub fn App.probe_at(mut a: App, kind: ProbeKind, bin: str, args: Vec<str>, ms: u64, owner: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let id = a.id()
+    a.probes.push(Probe { id, kind, owner })
+    let argv: Vec<str> = [bin.clone()]
+    argv.append_cloned(args)
+    let failed = if bin.is_empty() { "Not installed" } else { a.run_program(id, argv, []) }
+    if failed.is_empty() {
+        let _ = call(Cmd { op: "write", id }) // nothing to read: closes its input
+        a.after(ms, .ProbeLimit, id)
+    } else { a.probe_ended(Event { ev: "exit", id, n: 127, text: failed }) }
+}
+
+pub fn App.probe_late(mut a: App, id: u64) needs { MacSys } {
+    for i in 0..a.probes.len() { if a.probes[i].id == id { a.probes[i].late = true; let _ = call(Cmd { op: "kill", id }) } }
+}
+
+pub fn App.probe_ended(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let at: Option<u64> = .None
+    for i in 0..a.probes.len() { if a.probes[i].id == e.id { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let p = try { a.probes.remove(i)? } catch { std.NotFound => { return } }
+    match p.kind {
+        .Path => {
+            // the last line: a profile may print something of its own first
+            let line = ""
+            for l in murmur.text.lines(p.out) { if !murmur.text.trim(l).is_empty() { line = murmur.text.trim(l) } }
+            if e.n == 0 { a.add_dirs(line) }
+            if !find_program(a, "codex").is_empty() { a.probe(.Features, "codex", ["features", "list"], 5000, 0) }
+        }
+        .Features => { if e.n == 0 { a.codex_features = .Some(p.out) } }
+        .Claude => {
+            let s = if e.n == 127 && p.out.is_empty() { murmur.flow.Account {} } else if p.late { murmur.flow.Account { installed: true, detail: "Timed out checking sign-in" } } else { murmur.flow.claude_account(p.out, e.text) }
+            for k in 0..a.asks.len() { if a.asks[k].claude.is_none() { a.asks[k].claude = .Some(s.clone()) } }
+            a.settle_asks()
+        }
+        .Codex => {
+            let s = if e.n == 127 && p.out.is_empty() { murmur.flow.Account {} } else if p.late { murmur.flow.Account { installed: true, detail: "Timed out checking sign-in" } } else { murmur.flow.codex_account(e.n == 0, "${p.out}${e.text}") }
+            for k in 0..a.asks.len() { if a.asks[k].codex.is_none() { a.asks[k].codex = .Some(s.clone()) } }
+            a.settle_asks()
+        }
+        .Account => a.note_verified("claude", murmur.flow.claude_account(p.out, e.text).account)
+        .Renew => {
+            a.report("chatgpt_refresh", "{\"ok\":${e.n == 0}}")
+            if p.owner != 0 { a.login_renewed(p.owner) }
+        }
+        .Reset => {
+            if e.n == 0 { let _ = call(Cmd { op: "request", id: p.owner, text: "accessibility" }) } else { refuse(p.owner, murmur.text.trim(e.text)) }
+        }
+        .Heal => a.report("perms_healed", "${e.n == 0}")
+    }
+}
+
+/// More folders to look for programs in, without repeats.
+pub fn App.add_dirs(mut a: App, path: str) {
+    for d in std.text.split(path, ":") {
+        let seen = !d.starts_with("/")
+        for have in a.places.dirs { if have == d { seen = true } }
+        if !seen { a.places.dirs.push(d.clone()) }
+    }
+}
+
+pub fn App.provider_status(mut a: App, id: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.asks.push(Ask { id })
+    let claude = false
+    let codex = false
+    for p in a.probes { if p.kind == .Claude { claude = true }; if p.kind == .Codex { codex = true } }
+    if !claude { a.probe(.Claude, "claude", ["auth", "status"], 6000, 0) }
+    if !codex { a.probe(.Codex, "codex", ["login", "status"], 6000, 0) }
+}
+
+pub fn App.is_verified(a: App, provider: str, account: Option<str>) -> bool needs { std.sys.Clock } {
+    if a.setup.verified.get_view(provider) is .Some(v) {
+        if v.account is .Some(was) { if was != (account ?? "") { return false } }
+        return v.at_ms + TWO_WEEKS > wall_ms()
+    }
+    false
+}
+
+/// Answers the pages for which both apps have reported.
+pub fn App.settle_asks(mut a: App) needs { MacSys, std.sys.Clock } {
+    let left: Vec<Ask> = []
+    let any = false
+    for q in a.asks { if q.claude.is_some() && q.codex.is_some() { any = true } }
+    if !any { return }
+    let anthropic = !call(Cmd { op: "secret", text: "anthropic_key" }).text.is_empty()
+    let openai = !call(Cmd { op: "secret", text: "openai_key" }).text.is_empty()
+    let reach = call(Cmd { op: "permissions" }).accessibility
+    for q in std.mem.take(mut a.asks) {
+        if q.claude.is_none() || q.codex.is_none() { left.push(q.clone()); continue }
+        let c = q.claude ?? murmur.flow.Account {}
+        let x = q.codex ?? murmur.flow.Account {}
+        let verified = "{\"claude\":${c.logged_in && a.is_verified("claude", c.account.clone())},\"codex\":${x.logged_in && a.is_verified("codex", .None)},\"anthropic\":${anthropic && a.is_verified("anthropic", .None)},\"openai\":${openai && a.is_verified("openai", .None)}}"
+        answer(q.id, "{\"verified\":$verified,\"claude\":${std.json.encode(c)},\"codex\":${std.json.encode(x)},\"anthropicKey\":$anthropic,\"openaiKey\":$openai,\"accessibility\":$reach}")
+    }
+    a.asks = left
+}
+
+/// A real request worked: the settings page may say "Connected". Claude's is tied to the account.
+pub fn App.verified(mut a: App, provider: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if provider != "claude" { return a.note_verified(provider, .None) }
+    // asking who is signed in starts a program, so not after every dictation
+    if a.setup.verified.get_view(provider) is .Some(v) { if v.at_ms + 24 * 3600 * 1000 > wall_ms() { return } }
+    a.probe(.Account, "claude", ["auth", "status"], 6000, 0)
+}
+
+pub fn App.note_verified(mut a: App, provider: str, account: Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = a.setup.verified.insert(provider.clone(), Verified { at_ms: wall_ms(), account: account.clone() })
+    a.save_setup()
+}
+
+pub fn App.not_verified(mut a: App, provider: str) needs { std.sys.Fs } { let _ = a.setup.verified.remove(provider); a.save_setup() }
+
+pub fn App.save_setup(a: App) needs { std.sys.Fs } { try { murmur_store.write_private("${a.places.data}/setup.json", std.json.encode(a.setup))? } catch { std.sys.IoError { .. } => () } }
+
+pub fn App.setup_provider(mut a: App, id: u64, provider: str, action: str) needs { MacSys } {
+    let bin = if provider == "claude" || provider == "codex" { find_program(a, provider) } else { return refuse(id, "Install it first.") }
+    let run = if action == "install" {
+        if provider == "claude" { "curl -fsSL https://claude.ai/install.sh | bash" }
+        else if !find_program(a, "brew").is_empty() { "brew install codex" }
+        else { "npm install -g @openai/codex" }
+    } else if action == "login" && !bin.is_empty() { "${murmur.flow.sh_quote(bin)} ${if provider == "claude" { "auth login" } else { "login" }}" }
+    else { return refuse(id, "Install it first.") }
+    let why = call(Cmd { op: "terminal", text: run.clone() }).error
+    if why.is_empty() { answer(id, j(run)) } else { refuse(id, why) }
+}
+
+pub fn App.set_api_key(mut a: App, id: u64, name: str, value: str) needs { MacSys, std.sys.Fs } {
+    if name != "anthropic_key" && name != "openai_key" { return refuse(id, "unknown key") }
+    a.not_verified(if name == "anthropic_key" { "anthropic" } else { "openai" }) // a new key hasn't been proven yet
+    let why = call(Cmd { op: "set_secret", name: name.clone(), text: murmur.text.trim(value) }).error
+    if why.is_empty() { answer(id, "") } else { refuse(id, why) }
+}
+
+/// One tiny real rewrite through the person's own account.
+pub fn App.verify(mut a: App, id: u64, provider: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if !murmur.settings.is_provider(provider) || provider == "off" { return refuse(id, "unknown provider") }
+    let s = a.settings.clone()
+    s.provider = provider.clone()
+    s.style = "clean"
+    let ai = try { a.start_ai(s, .Verify, id)? } catch {
+        murmur.reply.Failed { message } => { a.not_verified(provider); return answer(id, "{\"ok\":false,\"ms\":0,\"error\":${j(message)}}") }
+    }
+    a.ask_ai(ai, murmur.rewrite.user_message("um testing testing one two three"))
+}
+
+pub fn App.test_rewrite(mut a: App, id: u64, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let given = std.json.encode(e.args.get("settings") ?? std.json.Value.Null)
+    let s = try { murmur.settings.normalized(std.json.decode<murmur.settings.Settings>(given)?) } catch { std.json.Bad { .. } => a.settings.clone() }
+    let text = arg(e, "text")
+    let ai = try { a.start_ai(s, .Test, id)? } catch { murmur.reply.Failed { message } => { return refuse(id, message) } }
+    if ai == 0 { answer(id, "{\"text\":${j(text)},\"ms\":0}") } else { a.ask_ai(ai, murmur.rewrite.user_message(text)) }
+}
+
+// ── history, installers, updates ──
+
+pub fn App.clear_history(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    a.history = []
+    let problem = a.write_history()
+    let file = "${a.places.data}/history.json"
+    if !problem.is_empty() { a.trouble("history: $problem"); remove_file(file) } // cleared means gone, also on a full disk
+    a.unsaved = false
+    a.held = []
+    murmur_store.forget(a.places.data)
+    remove_file(murmur_store.unreadable_copy(file))
+}
+
+/// Copy Last Dictation, from the menu.
+pub fn App.copy_last(mut a: App) needs { MacSys } {
+    if a.mode != .Idle { return }
+    let _ = call(Cmd { op: "pill", flag: true })
+    if a.history.is_empty() { return a.show("error", "", "Nothing dictated yet.", false) }
+    let text = a.history[0].text.clone()
+    if call(Cmd { op: "copy", text: text.clone() }).ok { a.show("done", text, "copied", false) } else { a.show("error", "", "Couldn't copy the text. It's in History.", false) }
+}
+
+struct Installer { path: str, name: str, mb: f64 }
+
+pub fn App.installers(a: App) -> Vec<Installer> needs { std.sys.Fs } {
+    let dir = "${a.places.home}/Downloads"
+    let out: Vec<Installer> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return out } }
+    for f in entries {
+        let handled = false
+        for h in a.setup.installers_handled { if h == f.name { handled = true } }
+        if handled || !murmur.flow.is_installer(f.name) { continue }
+        let path = "$dir/${f.name}"
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => { continue } }
+        if st.kind == .File { out.push(Installer { path, name: f.name.clone(), mb: st.len.to_f64() / 1048576.0 }) }
+    }
+    out
+}
+
+pub fn App.installers_json(a: App) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in a.installers() { out.push("{\"path\":${j(f.path)},\"name\":${j(f.name)},\"size_mb\":${std.json.encode(f.mb)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// "Delete the installer?" Only files `installers` found are touched, and they go to the Trash.
+pub fn App.handle_installers(mut a: App, id: u64, names: Vec<str>, delete: bool) needs { MacSys, std.sys.Fs } {
+    let trashed: u64 = 0
+    let why = ""
+    for f in a.installers() {
+        let named = false
+        for n in names { if n == f.name { named = true } }
+        if !named { continue }
+        if delete {
+            let e = call(Cmd { op: "trash", path: f.path.clone() }).error
+            if e.is_empty() { trashed += 1 } else { why = "Couldn't move ${f.name} to the Trash: $e" }
+        }
+        a.setup.installers_handled.push(f.name.clone())
+    }
+    a.save_setup()
+    if why.is_empty() { answer(id, "$trashed") } else { refuse(id, why) }
+}
+
+/// Looks for a newer version. This app never replaces itself: the page opens the download.
+pub fn App.check_update(mut a: App) needs { MacSys } {
+    if a.update_id != 0 { return }
+    a.update_id = a.id()
+    if a.update.state != "available" { a.update = Update { state: "checking" } }
+    let _ = call(Cmd { op: "http", id: a.update_id, url: RELEASES, ms: 15000, env: ["Accept: application/vnd.github+json", "User-Agent: Murmur"] })
+}
+
+/// True when the reply was the list of versions.
+pub fn App.update_replied(mut a: App, e: Event) -> bool needs { MacSys } {
+    if a.update_id == 0 || e.id != a.update_id { return false }
+    a.update_id = 0
+    if !e.error.is_empty() || e.n != 200 { a.update = Update { state: "error", error: .Some("Couldn't reach GitHub to check for updates.") } } else {
+        let v = murmur.flow.newer_release(e.text, VERSION)
+        a.update = if v.is_empty() { Update { state: "current" } } else { Update { state: "available", version: .Some(v) } }
+    }
+    let now = std.json.encode(a.update)
+    for id in std.mem.take(mut a.update_asks) { answer(id, now) }
+    tell_page("main", "update", now)
+    true
+}
+
+pub fn App.open_update(a: App) needs { MacSys } { if a.update.version is .Some(v) { let _ = call(Cmd { op: "open", text: "$RELEASE_PAGE$v" }) } }

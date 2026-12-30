@@ -95,26 +95,24 @@ pub fn openai(body: str) -> Reply fails { Failed } {
 @derive(std.Json)
 pub struct Message { pub role: str, pub content: str }
 
-/// One request to a web API with the conversation so far.
-pub service Api {
-    fn ask(messages: [Message]) -> Reply fails { Failed }
-}
+/// A conversation with a web API that goes on until the model finishes: a reply cut off by the
+/// output limit goes back as the assistant's turn with a request to continue, and the pieces are joined.
+pub struct Exchange { pub messages: Vec<Message>, out: str = "", rounds: u64 = 0 }
 
-/// Asks until the model finishes: a reply cut off by the output limit goes back as the assistant's
-/// turn with a request to continue, and the pieces are joined.
-pub fn until_done(user: str) -> str needs { Api } fails { Failed } {
-    let messages: Vec<Message> = [Message { role: "user", content: user.clone() }]
-    let out = ""
-    for round in 0..=murmur.rewrite.MAX_CONTINUATIONS {
-        let r = Api.ask(messages)?
-        out.push(r.text)
-        if !r.truncated || round == murmur.rewrite.MAX_CONTINUATIONS { break }
-        messages.push(Message { role: "assistant", content: r.text })
-        messages.push(Message { role: "user", content: murmur.rewrite.CONTINUE_MSG })
+pub fn Exchange.new(user: str) -> Exchange { Exchange { messages: [Message { role: "user", content: user.clone() }] } }
+
+/// Takes one reply: the whole answer, or none when `messages` has to be sent again.
+pub fn Exchange.saw(mut e: Exchange, r: Reply) -> Option<str> fails { Failed } {
+    e.out.push(r.text)
+    if r.truncated && e.rounds < murmur.rewrite.MAX_CONTINUATIONS {
+        e.rounds += 1
+        e.messages.push(Message { role: "assistant", content: r.text.clone() })
+        e.messages.push(Message { role: "user", content: murmur.rewrite.CONTINUE_MSG })
+        return .None
     }
-    let t = murmur.rewrite.tidy_output(out)
+    let t = murmur.rewrite.tidy_output(e.out)
     if t.is_empty() { fail Failed { message: "Empty AI response" } }
-    t
+    .Some(t)
 }
 
 /// The last `n` characters of `s` on one line, for the log.

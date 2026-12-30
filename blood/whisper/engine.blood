@@ -1,7 +1,8 @@
 /// whisper.cpp behind `murmur.transcribe.Recognizer`.
 namespace murmur_whisper
 
-pub extern service WhisperSys {
+/// One lock in the C file guards the model, so any thread may call these.
+pub shareable extern service WhisperSys {
     fn load(path: [u8], gpu: u32) -> i32 = "murmur_whisper_load"
     fn unload() = "murmur_whisper_unload"
     fn hear(

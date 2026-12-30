@@ -1,0 +1,266 @@
+/// Turning recordings into text: the bundled model (hear.blood), ChatGPT through Codex's sign-in, or
+/// Apple's recognizer; the wake word; and recordings kept from takes that failed. Port of
+/// src-tauri/src/{stt,chatgpt_stt,wake,keep}.rs.
+namespace murmur_app
+
+pub fn App.login(a: App) -> murmur.chatgpt.Login needs { MacSys, std.sys.Fs } fails { murmur.chatgpt.Failed } {
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(a.places.codex, 1024 * 1024)?) } catch {
+        std.sys.IoError { .. } => {
+            fail murmur.chatgpt.Failed { message: if find_program(a, "codex").is_empty() { "Install Codex and sign in with ChatGPT (Murmur › AI) to use ChatGPT speech recognition." } else {
+                "Sign in to Codex with ChatGPT (Murmur › AI) to use ChatGPT speech recognition. If you're signed in, Codex keeps its login in the keychain: set cli_auth_credentials_store = \"file\" in ~/.codex/config.toml."
+            } }
+        }
+    }
+    murmur.chatgpt.read_login(text)?
+}
+
+pub fn App.has_login(a: App) -> bool needs { MacSys, std.sys.Fs } { try { let _ = a.login()?; true } catch { murmur.chatgpt.Failed { .. } => false } }
+
+/// The engine a dictation will use: the chosen one when it is set up, otherwise the next best. The
+/// bundled model only knows English.
+pub fn App.engine_for(a: App, s: murmur.settings.Settings) -> str needs { MacSys, std.sys.Fs } {
+    let english = murmur.flow.is_english(s.language)
+    if s.voice == "system" { return "system" }
+    if s.voice == "chatgpt" && a.has_login() { return "chatgpt" }
+    if english && a.model_error.is_empty() { return "local" }
+    if !english && a.has_login() { "chatgpt" } else { "system" }
+}
+
+/// For the settings page: the engine in use, or Apple's (`system_only`).
+pub fn App.speech_status(a: App, system_only: bool) -> str needs { MacSys, std.sys.Fs } {
+    let engine = if system_only { "system" } else { a.engine_for(a.settings) }
+    if engine == "local" { return "{\"engine\":\"local\",\"ready\":true,\"can_request\":false,\"on_device\":true,\"detail\":\"Whisper small.en on this computer\"}" }
+    if engine == "chatgpt" { return "{\"engine\":\"chatgpt\",\"ready\":true,\"can_request\":false,\"on_device\":false,\"detail\":\"ChatGPT plan, through Codex's sign-in\"}" }
+    let p = call(Cmd { op: "permissions" })
+    let detail = match p.speech {
+        "granted" => if p.on_device { "Apple speech recognition, on this Mac" } else { "Apple speech recognition" }
+        "not_asked" => "Allow Speech Recognition so Murmur can hear you"
+        "restricted" => "Speech Recognition is restricted on this Mac"
+        _ => "Turn on Murmur in System Settings → Privacy & Security → Speech Recognition"
+    }
+    "{\"engine\":\"apple\",\"ready\":${p.speech == "granted"},\"can_request\":${p.speech == "not_asked"},\"on_device\":${p.on_device},\"detail\":${j(detail)}}"
+}
+
+/// Starts transcribing; `heard` gets the words.
+pub fn App.hear(mut a: App, why: Why, run: u64, engine: str, move audio: Vec<f32>, move vocab: Vec<str>, language: str, kept: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let id = a.id()
+    a.send_out(Hearing { id, why, run, engine: engine.clone(), audio, vocab, language: language.clone(), kept: kept.clone(), started: now() })
+}
+
+pub fn App.send_out(mut a: App, move h: Hearing) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if h.engine == "local" {
+        a.outbox.push(Clip { id: h.id, audio: h.audio.clone(), vocab: h.vocab.clone(), wake: h.why == .Wake })
+        a.hearings.push(h)
+        return
+    }
+    if h.engine == "chatgpt" { return a.send_chatgpt(h) }
+    // Apple: short clips are recognised better with a quarter second of silence around them
+    let padded = Vec.filled<f32>(4000, 0.0)
+    padded.append_copy(h.audio)
+    padded.append_copy(Vec.filled<f32>(4000, 0.0))
+    h.file = "${a.places.tmp}/clip-${h.id}.wav"
+    let id = h.id
+    let ok = try { murmur_store.write_private(h.file, murmur.vad.wav_bytes(padded))?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return a.heard_by(h, "", "Couldn't write a temporary file.") }
+    let c = Cmd { op: "hear", id, path: h.file.clone(), text: murmur.flow.locale_tag(h.language), argv: h.vocab.clone(), flag: h.why == .Wake }
+    a.hearings.push(h)
+    let _ = call(c)
+}
+
+/// ChatGPT, with the login Codex saved. Only Codex renews that login.
+pub fn App.send_chatgpt(mut a: App, move h: Hearing) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let login = try { a.login()? } catch { murmur.chatgpt.Failed { message } => { return a.heard_by(h, "", message) } }
+    if h.file.is_empty() {
+        let .Some(t) = murmur.vad.trim_silence(h.audio) else { return a.heard_by(h, "", "") }
+        h.voiced_ms = t.voiced_ms
+        h.file = "${a.places.tmp}/clip-${h.id}.wav"
+        let ok = try { murmur_store.write_private(h.file, murmur.vad.wav_bytes(t.audio))?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return a.heard_by(h, "", "Couldn't write a temporary file.") }
+    }
+    if !h.renewed && murmur.chatgpt.stale(login, wall_ms() / 1000, 60) {
+        h.renewed = true
+        let id = h.id
+        a.hearings.push(h)
+        return a.renew_login(id)
+    }
+    let headers: Vec<str> = ["Authorization: Bearer ${login.token}", "User-Agent: codex-cli"]
+    if !login.account.is_empty() { headers.push("chatgpt-account-id: ${login.account}") }
+    let c = Cmd { op: "http", id: h.id, url: murmur.chatgpt.ENDPOINT, method: "POST", path: h.file.clone(), env: headers, ms: 40000 }
+    a.hearings.push(h)
+    let _ = call(c)
+}
+
+/// Runs Codex once, which renews its own login. `id`: a recording waiting for it.
+pub fn App.renew_login(mut a: App, id: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let busy = false
+    for i in 0..a.probes.len() { if a.probes[i].kind == .Renew { busy = true; if id != 0 { a.probes[i].owner = id } } }
+    if !busy { a.probe(.Renew, "codex", ["exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--color", "never", "Reply with just: ok"], 60000, id) }
+}
+
+pub fn App.login_renewed(mut a: App, id: u64) needs { MacSys, std.sys.Fs, std.sys.Clock } { if a.take_hearing(id) is .Some(h) { a.send_chatgpt(h) } }
+
+/// Opens the connection while the person speaks, and renews a login that ends within a day.
+pub fn App.warm_chatgpt(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let login = try { a.login()? } catch { murmur.chatgpt.Failed { .. } => { return } }
+    if murmur.chatgpt.stale(login, wall_ms() / 1000, 24 * 3600) { a.renew_login(0) }
+    let _ = call(Cmd { op: "http", id: 0, url: "https://chatgpt.com/backend-api/", method: "HEAD", ms: 5000 })
+}
+
+pub fn App.take_hearing(mut a: App, id: u64) -> Option<Hearing> {
+    for i in 0..a.hearings.len() { if a.hearings[i].id == id { return try { .Some(a.hearings.remove(i)?) } catch { std.NotFound => .None } } }
+    .None
+}
+
+/// True when the reply was for a recording.
+pub fn App.chatgpt_replied(mut a: App, e: Event) -> bool needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(h) = a.take_hearing(e.id) else { return false }
+    if !e.error.is_empty() { a.heard_by(h, "", "Network error: ${e.error}"); return true }
+    if e.n == 401 && !h.renewed {
+        h.renewed = true
+        a.hearings.push(h)
+        a.renew_login(e.id)
+        return true
+    }
+    if e.n < 200 || e.n > 299 { a.heard_by(h, "", murmur.chatgpt.friendly(e.n, e.text)); return true }
+    let text = murmur.text.trim(murmur.chatgpt.heard(e.text))
+    let nothing = murmur.vad.is_phantom(text, h.voiced_ms)
+    a.heard_by(h, if nothing { "" } else { murmur.flow.tidy_words(text) }, "")
+    true
+}
+
+/// From the speech worker or Apple.
+pub fn App.on_heard(mut a: App, e: Event) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let .Some(h) = a.take_hearing(e.id) else { return }
+    let words = if h.engine == "local" { e.text.clone() } else { murmur.flow.tidy_words(e.text) }
+    a.heard_by(h, words, e.error)
+}
+
+/// The words, or why there are none. A failure of the bundled model, or a passing one of ChatGPT, is
+/// tried again with Apple's recognizer.
+pub fn App.heard_by(mut a: App, move h: Hearing, text: str, error: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let why = if a.trial.fault == "stt_error" && h.why == .Take { "Injected failure" } else { error.clone() }
+    if h.why != .Recover || !why.is_empty() { a.report("stt", "{\"ms\":${now() - h.started},\"ok\":${why.is_empty()},\"engine\":${j(h.engine)},\"for\":${j("${h.why}")},\"error\":${jn(why)}}") }
+    if !h.file.is_empty() { remove_file(h.file); h.file = "" }
+    if !why.is_empty() && h.why != .Wake && h.engine != "system" && (h.engine == "local" || murmur.chatgpt.is_transient(why)) && a.trial.fault.is_empty()
+        && call(Cmd { op: "permissions" }).speech == "granted" {
+        h.engine = "system"
+        return a.send_out(h)
+    }
+    match h.why {
+        .Wake => a.wake_heard(h.id, text)
+        .Recover => a.recovered(h, text, why)
+        .Take | .SinceWake => {
+            if a.mode == .Processing && a.take.run == h.run {
+                if h.why == .Take { a.got_words(text, why) } else { a.got_since(text) }
+                return
+            }
+            // stopped meanwhile: nothing is typed, but the words aren't lost
+            for i in 0..a.stopped.len() {
+                if a.stopped[i].run != h.run { continue }
+                let t = try { a.stopped.remove(i)? } catch { std.NotFound => { return } }
+                t.raw = murmur.text.trim(text)
+                if t.wake is .Some(w) { t.raw = murmur.wake.strip_wake(t.raw, w.phrase) }
+                return a.keep_stopped(t)
+            }
+        }
+    }
+}
+
+// ── wake word ──
+
+/// Whether the microphone should be listening for the wake word. Clips are only ever checked on this
+/// Mac: by the bundled model, or by Apple's recognizer in its on-device form.
+pub fn App.wake_wanted(a: App) -> bool needs { MacSys } {
+    if !a.settings.wake_word { return false }
+    let local = murmur.flow.is_english(a.settings.language) && a.model_error.is_empty()
+    if a.trial.on { return local }
+    let p = call(Cmd { op: "permissions" })
+    p.mic == "granted" && (local || (p.speech == "granted" && p.on_device))
+}
+
+/// Every few seconds, and whenever something changed: opens or closes the wake word's microphone.
+pub fn App.tend_wake(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode == .Holding || a.mode == .HandsFree { return } // the microphone belongs to a take
+    let want = a.wake_wanted()
+    let dead = a.mic_on && now() - a.last_audio > (if a.heard_any { 3000 } else { 10000 })
+    if a.mic_on && (!want || dead) {
+        if !a.trial.on { let _ = call(Cmd { op: "mic" }) }
+        a.mic_on = false
+        a.wake_ear.reset()
+        a.report("wake", "{\"listening\":false,\"dead\":$dead}")
+    }
+    if want && !a.mic_on {
+        a.open_microphone()
+        if a.mic_on { a.report("wake", "{\"listening\":true}") }
+    }
+    if a.settings.wake_word { a.only_after(3000, .Wake, 0) }
+}
+
+/// Microphone audio while idle: looks for the start of the phrase.
+pub fn App.wake_listen(mut a: App, x: Vec<f32>) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.wake_check != 0 { a.wake_more.append_copy(x); return } // one clip at a time; the rest waits
+    let clips = a.wake_ear.push(x)
+    if clips.is_empty() { return }
+    // each clip holds everything since the utterance began, so the last one is enough
+    a.wake_clip = clips[clips.len() - 1].clone()
+    a.wake_more = []
+    let local = murmur.flow.is_english(a.settings.language) && a.model_error.is_empty()
+    a.hear(.Wake, 0, if local { "local" } else { "system" }, a.wake_clip.clone(), [a.settings.wake_phrase.clone()], a.settings.language.clone(), "")
+    a.wake_check = a.ids
+}
+
+pub fn App.wake_heard(mut a: App, id: u64, text: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.wake_check != id { return }
+    a.wake_check = 0
+    let clip = std.mem.take(mut a.wake_clip)
+    let more = std.mem.take(mut a.wake_more)
+    if a.mode != .Idle || !a.settings.wake_word { return }
+    if murmur.wake.match_wake(text, a.settings.wake_phrase) is .Some(rest) {
+        a.report("wake_hit", "{\"with_command\":${!rest.is_empty()}}")
+        // the take goes on with this very microphone, from the start of the clip: no word is lost
+        let take = WakeTake { phrase: a.settings.wake_phrase.clone(), lead: clip.len(), rest }
+        clip.append_copy(more)
+        a.wake_ear.reset()
+        return a.begin(true, .Some(take), clip)
+    }
+    if !more.is_empty() { a.wake_listen(more) }
+}
+
+// ── recordings kept from takes that failed ──
+
+/// Transcribes the oldest one into History. A new dictation goes first; the next one follows when
+/// this is done.
+pub fn App.recover(mut a: App) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    if a.mode != .Idle { return a.only_after(500, .Recover, 0) }
+    for h in a.hearings { if h.why == .Recover { return } }
+    if a.unsaved && !a.write_history().is_empty() { return a.only_after(60000, .Recover, 0) } // still full: until it works
+    let skip = a.held.clone()
+    skip.append_cloned(a.tried)
+    for path in murmur_store.leftovers(a.places.data, skip) {
+        let audio = murmur_store.read_take(path) ?? Vec.new<f32>()
+        if !murmur.audio.has_speech(audio) { remove_file(path); continue }
+        let s = a.settings.clone()
+        return a.hear(.Recover, 0, a.engine_for(s), audio, s.dictionary.clone(), s.language.clone(), path)
+    }
+    // the ones that failed again wait for the next start, or the next failure
+    a.tried = []
+}
+
+pub fn App.recovered(mut a: App, move h: Hearing, text: str, error: str) needs { MacSys, std.sys.Fs, std.sys.Clock } {
+    let words = murmur.rewrite.apply_voice_commands(text)
+    let seconds = h.audio.len().to_f32() / 16000.0
+    a.report("recover", "{\"seconds\":${std.json.encode(seconds)},\"ok\":${error.is_empty()}}")
+    if !error.is_empty() { a.tried.push(h.kept.clone()) }
+    else if words.is_empty() { remove_file(h.kept) }
+    else {
+        let ts = wall_ms()
+        try { a.history.insert(0, murmur.settings.HistoryItem { ts, raw: words.clone(), text: words, provider: "off", seconds, ms: 0, app: "Recovered", style: a.settings.style.clone() })? } catch { std.NotFound => () }
+        // the recording goes only once History holds the words
+        if a.write_history().is_empty() { remove_file(h.kept) } else {
+            a.history.retain({ (i: murmur.settings.HistoryItem) -> bool => i.ts != ts })
+            a.tried.push(h.kept.clone())
+        }
+        tell_page("main", "history-changed", "null")
+    }
+    a.only_after(50, .Recover, 0)
+}

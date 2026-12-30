@@ -1,0 +1,109 @@
+/// The Mac, as Blood sees it: four C functions (native/mac.m) that carry JSON and audio.
+namespace murmur_app
+
+/// Main thread only.
+pub extern service MacSys {
+    fn wait(mut out: [u8], mut n: u64, ms: u32) -> i32 = "murmur_mac_wait"
+    fn call(json: [u8], mut out: [u8], mut n: u64) -> i32 = "murmur_mac_call"
+    fn audio(mut out: [f32], mut n: u64) -> i32 = "murmur_mac_audio"
+}
+
+/// From any thread.
+pub shareable extern service PostSys { fn post(json: [u8]) -> i32 = "murmur_mac_post" }
+
+/// One command for the Mac. Which fields mean something depends on `op`.
+@derive(std.Json)
+pub struct Cmd {
+    pub op: str
+    pub id: u64 = 0
+    pub text: str = ""
+    pub path: str = ""
+    pub name: str = ""
+    pub win: str = ""
+    pub url: str = ""
+    pub method: str = ""
+    pub argv: Vec<str> = []
+    pub env: Vec<str> = []
+    pub flag: bool = false
+    pub n: i64 = 0
+    pub ms: u64 = 0
+}
+
+/// Its answer.
+@derive(std.Json)
+pub struct Out {
+    pub error: str = ""
+    pub text: str = ""
+    pub name: str = ""
+    pub title: str = ""
+    pub id: str = ""
+    pub category: str = ""
+    pub schemes: Vec<str> = []
+    pub urls: Vec<str> = []
+    pub n: i64 = 0
+    pub pid: i64 = 0
+    pub ok: bool = false
+    pub single_line: bool = false
+    pub mic: str = ""
+    pub speech: str = ""
+    pub accessibility: bool = false
+    pub on_device: bool = false
+    pub not_installed: bool = false
+}
+
+@derive(std.Json)
+pub struct FocusInfo {
+    pub state: str = "unreadable"
+    pub role: str = ""
+    pub editable: i64 = -1
+    pub selection_settable: bool = false
+    pub app: str = "web"
+}
+
+/// Something that happened.
+@derive(std.Json)
+pub struct Event {
+    pub ev: str = ""
+    pub id: u64 = 0
+    pub text: str = ""
+    pub error: str = ""
+    pub win: str = ""
+    pub n: i64 = 0
+    pub ok: bool = false
+    pub args: std.json.Value = std.json.Value.Null
+    pub focus: FocusInfo = FocusInfo {}
+}
+
+priv const MAX_JSON: u64 = 64 * 1024 * 1024
+
+/// Runs one command; an answer that can't be read counts as empty.
+pub fn call(c: Cmd) -> Out needs { MacSys } {
+    let out = Vec.filled<u8>(4096, 0)
+    let n: u64 = 0
+    let rc = MacSys.call(std.json.encode(c), mut out, mut n)
+    if rc == 2 && n <= MAX_JSON {
+        out = Vec.filled<u8>(n, 0)
+        rc = MacSys.call("", mut out, mut n)
+    }
+    if rc != 1 { return Out { error: "the Mac didn't answer (${c.op})" } }
+    if n == 0 { return Out {} }
+    try { std.json.decode<Out>(std.text.from_utf8_lossy(out[0..n]))? } catch {
+        std.json.Bad { .. } => {
+            // a mistake in mac.m (such as a number where a bool belongs): must be seen in the log
+            let _ = MacSys.call(std.json.encode(Cmd { op: "trouble", text: "unreadable answer (${c.op})" }), mut out, mut n)
+            Out { error: "unreadable answer (${c.op})" }
+        }
+    }
+}
+
+/// Runs the windows until something happens, for `ms` at most.
+pub fn next_event(mut buf: Vec<u8>, ms: u32) -> Option<Event> needs { MacSys } {
+    let n: u64 = 0
+    let rc = MacSys.wait(mut buf, mut n, ms)
+    if rc == 2 && n <= MAX_JSON {
+        buf = Vec.filled<u8>(n, 0)
+        rc = MacSys.wait(mut buf, mut n, 0)
+    }
+    if rc != 1 { return .None }
+    try { .Some(std.json.decode<Event>(std.text.from_utf8_lossy(buf[0..n]))?) } catch { std.json.Bad { .. } => .Some(Event { ev: "unreadable" }) }
+}

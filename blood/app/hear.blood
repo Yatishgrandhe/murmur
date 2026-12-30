@@ -1,0 +1,35 @@
+/// The one worker thread: it owns the speech model and transcribes what it is sent, in order.
+namespace murmur_app
+
+pub struct Clip {
+    pub id: u64
+    pub audio: Vec<f32>
+    pub vocab: Vec<str>
+    pub wake: bool = false
+}
+
+priv fn tell(e: Event) needs { PostSys } { let _ = PostSys.post(std.json.encode(e)) }
+
+/// Runs until `inbox` closes, then frees the model (its Metal device insists on that before exit).
+pub fn listen(inbox: std.sync.Channel<Clip>, model: str) needs { murmur_whisper.WhisperSys, PostSys } {
+    provide { murmur_whisper.Whisper } {
+        let start = std.perf.now_ns()
+        let problem = try { warm_up(model)?; "" } catch { murmur.transcribe.Failed { message } => message }
+        tell(Event { ev: "model", error: problem, n: ((std.perf.now_ns() - start) / 1000000).to_i64() })
+        while true {
+            let clip = try { inbox.recv()? } catch { std.sync.ChannelClosed { .. } => { break } }
+            let tune = if clip.wake { murmur.transcribe.WAKE } else { murmur.transcribe.DICTATION }
+            try {
+                let text = murmur.transcribe.transcribe(clip.audio, clip.vocab, tune)?
+                tell(Event { ev: "heard", id: clip.id, text })
+            } catch { murmur.transcribe.Failed { message } => tell(Event { ev: "heard", id: clip.id, error: message }) }
+        }
+        murmur_whisper.unload()
+    }
+}
+
+/// Loads the model and runs it once on silence, so the GPU code is compiled before the first dictation.
+priv fn warm_up(model: str) needs { murmur_whisper.WhisperSys, murmur.transcribe.Recognizer } fails { murmur.transcribe.Failed } {
+    murmur_whisper.load(model, true)?
+    let _ = murmur.transcribe.Recognizer.hear(Vec.filled<f32>(16000, 0.0), murmur.transcribe.Pass { prompt: "", audio_ctx: 512, max_tokens: 17, temperature_inc: 0.0 })?
+}
