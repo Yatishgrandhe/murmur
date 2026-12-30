@@ -244,6 +244,49 @@ test('linking and research settings save, and research says when the AI cannot s
   assert.match(api.$('#researchNote').textContent, /Claude or ChatGPT plan/);
 });
 
+test('snippets are added, replaced under the same phrase, and deleted', async () => {
+  const ui = await boot({ settings: { onboarded: true } });   // settings from before snippets existed
+  const { $, tick } = ui;
+  const add = async (say, text) => { $('#snipSay').value = say; $('#snipText').value = text; $('#snipAdd').click(); await tick(20); };
+  assert.match($('#snips').textContent, /No snippets yet/);
+  await add('my address', '1 Main St\n<b>Springfield</b>');
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.saved().snippets)), [{ say: 'my address', text: '1 Main St\n<b>Springfield</b>' }]);
+  assert.equal($('#snips p').innerHTML, '1 Main St\n&lt;b&gt;Springfield&lt;/b&gt;', 'saved text is shown, not run as HTML');
+  assert.equal($('#snipSay').value, '');
+  await add('My address!', '2 Oak Ave');
+  assert.equal(ui.saved().snippets.length, 1);
+  await add('...', 'x'); await add('empty', '   ');
+  assert.equal(ui.saved().snippets.length, 1, 'a phrase without words or a blank text is refused');
+  $('[data-snip-edit]').click();
+  assert.equal($('#snipText').value, '2 Oak Ave');
+  $('[data-snip-del]').click(); await tick(20);
+  assert.equal(ui.saved().snippets.length, 0);
+});
+
+test('history can be searched by what was said, written, or the app', async () => {
+  const item = (raw, text, app, ts) => ({ ts, raw, text, app, provider: 'claude', seconds: 1, ms: 300 });
+  const ui = await boot({ settings: { onboarded: true }, history: [item('um the budget', 'The budget is ready.', 'Slack', 2), item('see you friday', 'See you Friday!', 'Mail', 1)] });
+  const { $, w } = ui;
+  const find = q => { $('#histFind').value = q; $('#histFind').dispatchEvent(new w.Event('input')); return [...w.document.querySelectorAll('#history .item')].map(e => +e.dataset.ts); };
+  assert.deepEqual(find('BUDGET'), [2]);
+  assert.deepEqual(find('mail friday'), [1]);
+  assert.deepEqual(find('um'), [2]);
+  assert.deepEqual(find('budget friday'), []);
+  assert.match($('#history').textContent, /No matches/);
+  assert.deepEqual(find(''), [2, 1]);
+});
+
+test('write in another language and send by voice are saved', async () => {
+  const ui = await boot({ settings: { onboarded: true, provider: 'off' } });
+  const { $, w, tick } = ui;
+  assert.equal($('#voiceSend').checked, false, 'pressing Return is off until chosen');
+  $('#voiceSend').checked = true; $('#voiceSend').dispatchEvent(new w.Event('change')); await tick(20);
+  assert.equal(ui.saved().voice_send, true);
+  $('#writeIn').value = 'es'; $('#writeIn').dispatchEvent(new w.Event('change')); await tick(20);
+  assert.equal(ui.saved().write_in, 'es');
+  assert.match($('#writeInNote').textContent, /No rewrite/);
+});
+
 test('a hidden settings window does not refetch or re-render history until it is shown again', async () => {
   const item = (text, ts) => ({ ts, raw: text, text, provider: 'claude', seconds: 1, ms: 300 });
   const history = [item('first take', Date.now() - 60000)];

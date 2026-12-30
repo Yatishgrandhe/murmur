@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '
 
 // ───────── bridge (with a mock so the UI can be previewed in a browser) ─────────
 const mock = (() => {
-  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 3000, prompt_questions: true, link_context: true, research: 'button', onboarded: !location.hash.includes('onboard') };
+  const s = { shortcut: 'Alt+Space', provider: 'claude', style: 'clean', custom_prompt: '', language: 'en', claude_model: 'haiku', codex_model: '', anthropic_model: 'claude-haiku-5-5', openai_model: 'gpt-5-mini', voice: 'local', app_styles: true, voice_edit: true, context_styles: {}, auto_update: true, dictionary: ['Kubernetes', 'Murmur'], snippets: [{ say: 'my address', text: '1 Main Street\nSpringfield' }], write_in: '', voice_send: false, restore_clipboard: false, wake_word: false, wake_phrase: 'Hey Murmur', sounds: true, end_pause_ms: 3000, prompt_questions: true, link_context: true, research: 'button', onboarded: !location.hash.includes('onboard') };
   const now = Date.now();
   const history = [
     { ts: now - 6e4, raw: 'um so can you send me the the report by friday no sorry thursday thanks', text: 'Can you send me the report by Thursday? Thanks!', provider: 'claude', seconds: 5.2, ms: 1180 },
@@ -50,6 +50,7 @@ const ICON = {
   wave: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 10v4M7 7v10M11 4v16M15 8v8M19 6v12M23 11v2"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4.5A1.5 1.5 0 0 1 5.5 3H20v15H5.5A1.5 1.5 0 0 0 4 19.5zM4 19.5A1.5 1.5 0 0 0 5.5 21H20"/></svg>',
   update: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9"/><path d="M18.5 3v4.2h-4.2M5.5 21v-4.2h4.2"/></svg>',
+  snip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/><path d="M8.5 9h7M8.5 12h4"/></svg>',
   clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="8" y="8" width="12" height="12" rx="2.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
@@ -142,7 +143,7 @@ function renderHome() {
   const savedMin = Math.max(0, w / 40 - w / 150);   // typing ~40 wpm vs speaking ~150 wpm
   // under a minute, show seconds: a fresh install with a few dictations shouldn't read "0m"
   $('#stSaved').textContent = savedMin >= 60 ? `${(savedMin / 60).toFixed(1)}h` : savedMin >= 1 ? `${Math.round(savedMin)}m` : `${Math.round(savedMin * 60)}s`;
-  const recent = h.filter(i => i.provider !== 'off').slice(0, 20);
+  const recent = h.filter(i => i.provider !== 'off' && i.provider !== 'snippet').slice(0, 20);
   $('#stSpeed').textContent = recent.length ? `${(recent.reduce((n, i) => n + i.ms, 0) / recent.length / 1000).toFixed(1)}s` : '–';
   $('#recent').innerHTML = h.length ? h.slice(0, 4).map(itemHTML).join('') : `<div class="empty"><b>Nothing yet</b>Your dictations will show up here.</div>`;
   paintIcons($('#recent'));
@@ -152,7 +153,7 @@ function itemHTML(i) {
   return `<div class="item" data-ts="${i.ts}">
     <p>${esc(i.text)}</p>
     ${changed ? `<p class="raw">${esc(i.raw)}</p>` : ''}
-    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(HIST_STYLE[i.style] || i.style) : ''}</span>` : ''}${i.linked ? `<span>${i.linked} earlier prompt${i.linked > 1 ? 's' : ''} linked</span>` : ''}${i.findings?.length ? `<span>${i.findings.length} finding${i.findings.length > 1 ? 's' : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
+    <div class="meta"><span>${ago(i.ts)}</span><span class="badge ${i.provider === 'off' ? '' : 'ok'}">${esc(PROV[i.provider]?.name === 'No rewrite' ? 'Raw' : PROV[i.provider]?.name || HIST_STYLE[i.provider] || i.provider)}</span>${i.app ? `<span>${esc(i.app)}${i.style ? ' · ' + esc(HIST_STYLE[i.style] || i.style) : ''}</span>` : ''}${i.linked ? `<span>${i.linked} earlier prompt${i.linked > 1 ? 's' : ''} linked</span>` : ''}${i.findings?.length ? `<span>${i.findings.length} finding${i.findings.length > 1 ? 's' : ''}</span>` : ''}<span>${i.seconds.toFixed(1)}s audio · ${(i.ms / 1000).toFixed(1)}s</span></div>
     <div class="acts"><button class="btn icon" data-copy title="Copy"><i data-i="copy"></i></button><button class="btn icon" data-del title="Delete"><i data-i="trash"></i></button></div>
   </div>`;
 }
@@ -165,7 +166,7 @@ document.addEventListener('click', async e => {
 
 // ───────── AI ─────────
 function renderProviders() {
-  paintResearch();
+  paintResearch(); paintWriteIn();
   $('#providers').innerHTML = Object.entries(PROV).map(([id, p]) => `
     <button class="prov ${st.settings.provider === id ? 'on' : ''}" data-p="${id}">
       <span class="st ${provState(id)}"></span>
@@ -254,7 +255,7 @@ const STYLE_DESC = {
 };
 const STYLE_NAME = { clean: 'Clean', polished: 'Polished', casual: 'Casual', email: 'Email', prompt: 'Prompt', custom: 'Custom' };
 // history only (not a style you pick): the dictation was an edit of selected text
-const HIST_STYLE = { ...STYLE_NAME, edit: 'Edit' };
+const HIST_STYLE = { ...STYLE_NAME, edit: 'Edit', snippet: 'Snippet' };
 const CTX_APPS = {
   chat: 'Slack, Discord, Teams, WhatsApp, Messages',
   email: 'Mail, Outlook, Spark, Superhuman',
@@ -391,6 +392,12 @@ window.addEventListener('keydown', async e => {
 $('#resetShortcut').onclick = async () => { if (await save({ shortcut: st.defaultShortcut })) { paintShortcut(); toast('Shortcut reset'); } };
 $('#sounds').onchange = e => save({ sounds: e.target.checked });
 $('#restore').onchange = e => save({ restore_clipboard: e.target.checked });
+$('#voiceSend').onchange = e => save({ voice_send: e.target.checked });
+$('#writeIn').onchange = async e => { await save({ write_in: e.target.value }); paintWriteIn(); };
+function paintWriteIn() {
+  $('#writeIn').value = st.settings.write_in || '';
+  $('#writeInNote').textContent = st.settings.write_in && st.settings.provider === 'off' ? ' Not translating now: “No rewrite” is chosen above.' : '';
+}
 $('#wakeWord').onchange = async e => {
   // turning it on checks (and, if needed, asks for) the microphone first
   if (e.target.checked && !(await enableWake())) { e.target.checked = false; return toast(WAKE_MIC_NOTE()); }
@@ -515,12 +522,43 @@ $('#chipIn').onkeydown = async e => {
   await save({ dictionary: [...st.settings.dictionary, ...vals] }); e.target.value = ''; renderChips();
 };
 
+// ───────── snippets ─────────
+// the same rule as the backend: "My address." and "my address" are one phrase
+const snipKey = t => (t.toLowerCase().replace(/['\u2019]/g, '').match(/[\p{L}\p{N}]+/gu) || []).join(' ');
+function renderSnippets() {
+  const list = st.settings.snippets || [];
+  $('#snips').innerHTML = list.map((s, i) => `<div class="snip"><div class="grow"><b>“${esc(s.say)}”</b><p>${esc(s.text)}</p></div>
+    <button class="btn" data-snip-edit="${i}" aria-label="Edit ${esc(s.say)}">Edit</button><button class="btn icon" data-snip-del="${i}" title="Delete" aria-label="Delete ${esc(s.say)}"><i data-i="trash"></i></button></div>`).join('') || '<span class="muted">No snippets yet.</span>';
+  paintIcons($('#snips'));
+  $$('[data-snip-del]').forEach(b => b.onclick = async () => { if (await save({ snippets: list.filter((_, i) => i !== +b.dataset.snipDel) })) renderSnippets(); });
+  // back into the form; saving under the same phrase replaces it
+  $$('[data-snip-edit]').forEach(b => b.onclick = () => { const s = list[+b.dataset.snipEdit]; $('#snipSay').value = s.say; $('#snipText').value = s.text; $('#snipText').focus(); });
+}
+$('#snipAdd').onclick = async () => {
+  const say = $('#snipSay').value.trim(), text = $('#snipText').value, k = snipKey(say);
+  if (!k) return toast('Type the phrase you will say');
+  if (!text.trim()) return toast('Type the text to paste');
+  const others = (st.settings.snippets || []).filter(s => snipKey(s.say) !== k);
+  if (others.length >= 200) return toast('200 snippets is the limit');
+  if (!(await save({ snippets: [...others, { say, text }] }))) return;
+  $('#snipSay').value = ''; $('#snipText').value = ''; renderSnippets(); toast(`Say “${say}” to paste it`);
+};
+
 // ───────── history ─────────
+// every word typed has to appear somewhere in the item
+function findHistory(list, query) {
+  const want = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!want.length) return list;
+  return list.filter(i => { const all = `${i.text} ${i.raw} ${i.app || ''}`.toLowerCase(); return want.every(w => all.includes(w)); });
+}
+$('#histFind').oninput = () => renderHistory();
 function renderHistory() {
-  $('#history').innerHTML = st.history.length ? st.history.map(itemHTML).join('') : `<div class="empty"><b>No history</b>Hold ${keysHTML(st.settings.shortcut)} and say something.</div>`;
+  const found = findHistory(st.history, $('#histFind').value);
+  $('#histFind').classList.toggle('hidden', !st.history.length);
+  $('#history').innerHTML = found.length ? found.map(itemHTML).join('') : st.history.length ? '<div class="empty"><b>No matches</b>Try fewer or different words.</div>' : `<div class="empty"><b>No history</b>Hold ${keysHTML(st.settings.shortcut)} and say something.</div>`;
   paintIcons($('#history'));
 }
-$('#clearHist').onclick = async () => { await invoke('clear_history'); st.history = []; renderHistory(); renderHome(); toast('History cleared'); };
+$('#clearHist').onclick = async () => { await invoke('clear_history'); st.history = []; $('#histFind').value = ''; renderHistory(); renderHome(); toast('History cleared'); };
 
 // ───────── live status ─────────
 function renderStatus(phase) {
@@ -776,7 +814,8 @@ async function checkInstallers() {
 
 // ───────── boot ─────────
 function renderAll() {
-  paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderAppStyles(); renderUpdate(); renderSpeech(); renderChips(); renderHistory(); renderStatus(); renderPerm();
+  paintShortcut(); renderHome(); renderProviders(); renderStyle(); renderAppStyles(); renderUpdate(); renderSpeech(); renderChips(); renderSnippets(); renderHistory(); renderStatus(); renderPerm();
+  $('#voiceSend').checked = !!st.settings.voice_send;
   $('#sounds').checked = st.settings.sounds; $('#restore').checked = st.settings.restore_clipboard; $('#autostart').checked = st.launchAtLogin;
   $('#wakeWord').checked = !!st.settings.wake_word; $('#wakePhrase').value = st.settings.wake_phrase || 'Hey Murmur'; $('#wakeRow').classList.toggle('hidden', !st.settings.wake_word); paintPause(); $('#promptQuestions').checked = st.settings.prompt_questions !== false; $('#linkContext').checked = st.settings.link_context !== false; paintResearch();
 }
