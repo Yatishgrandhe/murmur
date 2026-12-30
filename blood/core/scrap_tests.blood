@@ -1,0 +1,8 @@
+namespace murmur.text
+
+/// Up to 24 of `parts` in a random order: junk made of the pieces a parser looks for.
+pub fn scrap(mut random: std.Tape, parts: [str]) -> str {
+    let out = ""
+    for _i in 0..random.pick(24) { out.push(parts[random.pick(parts.len())]) }
+    out
+}

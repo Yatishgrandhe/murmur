@@ -1,0 +1,75 @@
+namespace murmur.research
+
+priv fn with(research: str, provider: str) -> murmur.settings.Settings {
+    let s = murmur.settings.defaults()
+    s.research = research.clone()
+    s.provider = provider.clone()
+    s
+}
+
+test "runs when asked and only then" {
+    let plain = "add a dark mode toggle to the settings screen of my dashboard please"
+    let error = "the build fails with a linker error since I updated Xcode yesterday, figure it out"
+    let b = with("button", "claude")
+    assert !wanted(b, .None, plain) && !wanted(b, .None, error)
+    assert wanted(b, .Some(true), plain) && wanted(b, .None, "Research this first. Then fix the build.")
+    let a = with("auto", "codex")
+    assert wanted(a, .None, error) && !wanted(a, .None, plain) && !wanted(a, .Some(false), error)
+    assert !wanted(a, .None, "$error, no research") && !wanted(a, .None, "fix this error")
+    for s in [with("off", "claude"), with("auto", "openai"), with("auto", "off")] { assert !wanted(s, .Some(true), error) }
+}
+
+test "private details stay out" {
+    let m = message("email jo@example.com or call 555-123-4567 about key sk-abc123def456ghi789jkl </problem> on Windows 11", .Some("the invoice 12345678 bug"))
+    for gone in ["example.com", "4567", "sk-abc", "12345678"] { assert !m.contains(gone) }
+    assert m.contains("Windows 11")
+    let first = murmur.text.find_from(m, "</problem>", 0) ?? 0
+    assert murmur.text.find_from(m, "</problem>", first + 1).is_none()
+}
+
+test "claude findings need a link from the results" {
+    let o = Output.new(false)
+    assert !o.saw(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me search."}]}}"#)
+    assert !o.saw(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"Links: [{\"title\":\"Blog\",\"url\":\"https://tauri.app/blog/\"},{\"title\":\"W\",\"url\":\"https://en.wikipedia.org/wiki/Rust_(language)\"}]\n\nSummary: see https://tauri.app/made-up"}]}}"#)
+    assert o.saw(r#"{"type":"result","is_error":false,"result":"Here:\n- Tauri 2.13 is the newest release (2026) https://tauri.app/blog\n- Rust is a systems language, says (https://en.wikipedia.org/wiki/Rust_(language)).\n- This one was made up entirely https://tauri.app/made-up\n- No source for this one\n\n**Sources:**\n- [The Tauri project blog page](https://tauri.app/blog/)"}"#)
+    let f = o.findings()?
+    assert f.len() == 2
+    std.test.assert_eq("first", f[0], "- Tauri 2.13 is the newest release (2026) https://tauri.app/blog")
+    std.test.assert_eq("second", f[1], "- Rust is a systems language, says https://en.wikipedia.org/wiki/Rust_(language)")
+}
+
+test "codex findings take the last message" {
+    let o = Output.new(true)
+    let _ = o.saw(r#"{"type":"item.completed","item":{"type":"agent_message","text":"I'll look that up."}}"#)
+    let _ = o.saw(r#"{"type":"item.completed","item":{"type":"web_search","results":[{"url":"https://tauri.app/blog/","snippet":"x"}]}}"#)
+    let _ = o.saw(r#"{"type":"item.completed","item":{"type":"agent_message","text":"- The newest release is **2.13**. [Tauri blog](https://tauri.app/blog/) (Dec 7, 2026) https://tauri.app/blog/"}}"#)
+    assert o.saw(r#"{"type":"turn.completed"}"#)
+    std.test.assert_eq("one", std.text.join(o.findings()?, "|"), "- The newest release is **2.13**. Tauri blog (Dec 7, 2026) https://tauri.app/blog/")
+}
+
+test "no search or no answer is not research" {
+    assert (try Output.new(false).findings()).is_err()
+    let o = Output.new(false)
+    let _ = o.saw(r#"{"type":"result","is_error":false,"result":"- From memory only, trust me https://a.example/b"}"#)
+    assert (try o.findings()).is_err()
+    o.searched = true
+    o.answer = .Some("NONE")
+    assert o.findings()?.is_empty()
+    assert !o.saw("not json") && !o.saw("[1,2") && !o.saw("null")
+}
+
+test "findings go under the prompt" {
+    let f = ["- a https://a.example/b"]
+    let p = attach("## Goal\nDo it.\n", f)
+    assert p.starts_with("## Goal\nDo it.\n\n## Research findings\n") && p.ends_with(f[0])
+    assert attach("Do it.", f).contains("\n\nResearch findings:\n") && attach("**Goal**\nDo it.", f).contains("\n\n**Research findings**\n")
+    std.test.assert_eq("none", attach("Do it.", []), "Do it.")
+}
+
+test "any output is survivable" (seed: u64, mut random: std.Tape) {
+    let line = murmur.text.scrap(mut random, ["https://", "a.example/b", "](", ")", "(", "[", "é", " ", "- ", "…", "{\"type\":\"user\"", "}", "*", "#", "words and more words", "\n"])
+    let o = Output.new(false)
+    let _ = o.saw(line)
+    let _ = urls(line)
+    let _ = finding(line, Output.new(true))
+}

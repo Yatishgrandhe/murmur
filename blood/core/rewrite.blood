@@ -130,6 +130,10 @@ pub fn system_prompt(s: murmur.settings.Settings) -> str {
         let list = std.text.join(vocab, ", ")
         p.push("Always spell these exactly as written: $list.\n")
     }
+    if murmur.settings.translate_to(s) is .Some(lang) {
+        // the earlier "keep the speaker's language" rule is for people who didn't ask for this
+        p.push("Output language: $lang. Write the whole output in natural $lang, whatever language the transcript is in; this overrides any rule above about keeping the speaker's language. Keep names, code, commands and links as they are. A transcript already in $lang is only rewritten.\n")
+    }
     p
 }
 
@@ -322,7 +326,11 @@ priv fn unsaid_email(line: str, spoken: str, dictated: str) -> bool {
 
 /// Last safety net before anything is typed: drops echoed CLI blocks, sandbox details, email
 /// addresses and names the speaker didn't say, and refusals (their own words are typed instead).
-pub fn scrub(out: str, spoken: str) -> str {
+pub fn scrub(out: str, spoken: str) -> str { scrub_as(out, spoken, false) }
+
+/// `translated`: the output is in another language than the words, so a closing or a name in it
+/// can't be compared with what was said.
+pub fn scrub_as(out: str, spoken: str, translated: bool) -> str {
     let low = std.text.lower(spoken)
     // "jordan at acme dot com" is that address, said aloud
     let dictated = low.replace(" at ", "@").replace(" dot ", ".").replace(" ", "")
@@ -332,7 +340,8 @@ pub fn scrub(out: str, spoken: str) -> str {
         if leaks(std.text.lower(line), low, ["/private/var/folders/", "/var/folders/", "\\appdata\\local\\temp", "working directory:", "not a git repository", "is a git repository"]) { continue }
         kept.push(line.clone())
     }
-    let t = murmur.text.trim(strip_unspoken_signoff(std.text.join(kept, "\n"), low))
+    let joined = std.text.join(kept, "\n")
+    let t = murmur.text.trim(if translated { joined } else { strip_unspoken_signoff(joined, low) })
     if t.is_empty() || refused(t, low) { murmur.text.trim(spoken) } else { t }
 }
 

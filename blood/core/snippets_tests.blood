@@ -1,0 +1,44 @@
+namespace murmur.snippets
+
+priv fn one(say: str, text: str) -> Snippet { Snippet { say: say.clone(), text: text.clone() } }
+
+test "a phrase said alone gives its text" {
+    let list = [one("my address", "1 Main St\nSpringfield"), one("Bob's link", "https://example.com/bob")]
+    std.test.assert_eq("plain", matching(list, "My address.") ?? "", "1 Main St\nSpringfield")
+    std.test.assert_eq("insert", matching(list, "Insert my address") ?? "", "1 Main St\nSpringfield")
+    std.test.assert_eq("apostrophe", matching(list, "bobs link!") ?? "", "https://example.com/bob")
+    std.test.assert_eq("curly", matching(list, "Bob’s link") ?? "", "https://example.com/bob")
+}
+
+test "a phrase inside a sentence is just words" {
+    let list = [one("my address", "x")]
+    for t in ["send it to my address", "my address is wrong", "", "...", "insert", "paste my"] { assert matching(list, t).is_none() }
+}
+
+test "unusable and repeated snippets go" {
+    let out = normalized([one("  my   sig ", "A  \n"), one("My sig!", "B"), one("...", "C"), one("empty", " \n ")])
+    assert out.len() == 1
+    std.test.assert_eq("say", out[0].say, "my sig")
+    std.test.assert_eq("text", out[0].text, "A")
+    let many: Vec<Snippet> = []
+    for i in 0..300 { many.push(one("n $i", "t")) }
+    assert normalized(many).len() == MAX_SNIPPETS
+}
+
+test "send it has to be its own last sentence" {
+    for t in ["On my way. Send it.", "On my way. send it", "On my way! Send the message.", "On my way.\nPress enter.", "On my way… hit enter"] {
+        let s = split_send(t)
+        assert s.send && s.text.starts_with("On my way")
+    }
+    std.test.assert_eq("left", split_send("On my way. Send it.").text, "On my way.")
+    for t in ["Send it.", "When it's ready, send it.", "Fix it. Then send it to Bob.", "", "... send it", "Don't. Send it later."] {
+        let s = split_send(t)
+        assert !s.send
+        std.test.assert_eq("unchanged", s.text, t)
+    }
+}
+
+test "return is pressed in chats and assistants only" {
+    assert may_send(.Some("chat")) && may_send(.Some("ai"))
+    assert !may_send(.Some("code")) && !may_send(.Some("email")) && !may_send(.None)
+}

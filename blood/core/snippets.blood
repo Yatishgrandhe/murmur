@@ -1,0 +1,64 @@
+/// Snippets ("my address" pastes the full address) and saying "send it" at the end of a message.
+/// Both are decided from the transcript, before any AI sees it. Port of src-tauri/src/snippets.rs.
+namespace murmur.snippets
+
+/// Saying `say` (alone, or after "insert" or "paste") pastes `text` exactly as saved.
+@derive(std.Json, Show, Eq)
+pub struct Snippet { pub say: str = "", pub text: str = "" }
+
+pub const MAX_SNIPPETS: u64 = 200
+/// Longest saved text, in characters.
+pub const MAX_TEXT: u64 = 20000
+
+/// Lowercase words without punctuation, so "My address." and "my address" are the same.
+priv fn key(t: str) -> str { std.text.join(murmur.text.alnum_words(t.replace("'", "").replace("’", "")), " ") }
+
+/// Trims, drops unusable entries, and keeps the first of two that would answer to the same words.
+pub fn normalized(list: [Snippet]) -> Vec<Snippet> {
+    let seen: std.Set<str> = std.Set.new()
+    let out: Vec<Snippet> = []
+    for s in list {
+        let k = key(s.say)
+        let text = std.text.trim_end(murmur.text.first_chars(std.text.trim_end(s.text), MAX_TEXT))
+        if k.is_empty() || murmur.text.trim(text).is_empty() || out.len() == MAX_SNIPPETS || !seen.insert(k) { continue }
+        out.push(Snippet { say: murmur.text.squash(s.say), text })
+    }
+    out
+}
+
+/// The saved text when the whole dictation is a snippet's phrase. Never inside a longer sentence:
+/// "send it to my address" stays what was said.
+pub fn matching(list: [Snippet], spoken: str) -> Option<str> {
+    let said = key(spoken)
+    if said.is_empty() { return .None }
+    for s in list { if key(s.say) == said { return .Some(s.text.clone()) } }
+    for p in ["insert ", "paste "] {
+        if !said.starts_with(p) { continue }
+        for s in list { if key(s.say) == said[p.len()..said.len()] { return .Some(s.text.clone()) } }
+    }
+    .None
+}
+
+pub struct Split { pub text: str, pub send: bool }
+
+/// Takes a closing "send it" or "press enter" off the transcript. It has to be a sentence of its own
+/// after something else: "when it's ready, send it" and a lone "Send it." are typed as they are.
+pub fn split_send(spoken: str) -> Split {
+    let whole = std.text.trim_end(spoken)
+    let end = whole.len()
+    while end > 0 && (std.text.byte(whole, end - 1) == 46 || std.text.byte(whole, end - 1) == 33 || std.text.byte(whole, end - 1) == 44) { end -= 1 }
+    let body = std.text.trim_end(whole[0..end])
+    let cut: u64 = 0
+    for stop in [".", "!", "?", "\n", "…"] {
+        let at = try { std.text.rfind(body, stop)? + stop.len() } catch { std.NotFound => 0 }
+        cut = std.num.max(cut, at)
+    }
+    if cut > 0 {
+        let sends = match key(body[cut..body.len()]) { "send it" | "send message" | "send the message" | "press enter" | "hit enter" | "press return" => true, _ => false }
+        if sends && !key(body[0..cut]).is_empty() { return Split { text: std.text.trim_end(body[0..cut]), send: true } }
+    }
+    Split { text: spoken.clone(), send: false }
+}
+
+/// Return is only pressed in chat apps and AI assistants: in a terminal it would run what was typed.
+pub fn may_send(context: Option<str>) -> bool { (context ?? "") == "chat" || (context ?? "") == "ai" }

@@ -40,3 +40,18 @@ test "files from another version load" {
     let h = std.json.decode<Vec<HistoryItem>>("[{\"ts\":1,\"raw\":\"um hi\",\"text\":\"Hi\",\"provider\":\"claude\",\"seconds\":1.5,\"ms\":20}]")?
     assert h.len() == 1 && h[0].app.is_empty() && h[0].findings.is_empty() && h[0].seconds == 1.5
 }
+
+test "write in takes known languages only" {
+    std.test.assert_eq("es", translate_to(parse("{\"write_in\":\" es \"}")?) ?? "", "Spanish")
+    std.test.assert_eq("unknown", parse("{\"write_in\":\"klingon\"}")?.write_in, "")
+    assert translate_to(defaults()).is_none()
+    let s = parse("{\"write_in\":\"es\"}")?
+    s.style = "edit"
+    assert translate_to(s).is_none()
+}
+
+test "snippets load and are cleaned" {
+    let s = parse("{\"snippets\":[{\"say\":\" my  sig \",\"text\":\"A\"},{\"say\":\"\",\"text\":\"B\"}],\"voice_send\":true}")?
+    assert s.voice_send && s.snippets.len() == 1
+    std.test.assert_eq("say", s.snippets[0].say, "my sig")
+}
